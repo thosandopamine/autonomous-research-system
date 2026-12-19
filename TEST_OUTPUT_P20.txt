@@ -1,8 +1,8 @@
 $ .venv/bin/python -m pytest -q
-..s..................................................................... [ 42%]
-........................................................................ [ 85%]
-........................                                                 [100%]
-167 passed, 1 skipped in 2.43s
+..s..................................................................... [ 41%]
+........................................................................ [ 83%]
+............................                                             [100%]
+171 passed, 1 skipped in 2.61s
 
 $ .venv/bin/python -m pytest --collect-only -q
 tests/test_p20_contracts.py::test_both_adapters_implement_contract
@@ -131,6 +131,10 @@ tests/test_p20_final_review.py::test_write_boundary_mutated_expected_title_guard
 tests/test_p20_final_review.py::test_write_boundary_single_attr_mutation_blocked[allow_master-True]
 tests/test_p20_final_review.py::test_write_boundary_single_attr_mutation_blocked[expected_title-ARS_MASTER]
 tests/test_p20_final_review.py::test_write_boundary_simultaneous_mutation_cannot_bypass_to_master
+tests/test_p20_final_review.py::test_write_boundary_replacing_write_identity_cannot_bypass[setattr]
+tests/test_p20_final_review.py::test_write_boundary_replacing_write_identity_cannot_bypass[dict_plant]
+tests/test_p20_final_review.py::test_write_boundary_replacing_write_identity_cannot_bypass[object_setattr]
+tests/test_p20_final_review.py::test_write_boundary_registry_identity_survives_all_tampering
 tests/test_p20_final_review.py::test_write_boundary_ensure_test_spreadsheet_refuses_master_title
 tests/test_p20_final_review.py::test_p03_duplicate_persisted_seq_group_all_invalid_no_survivor
 tests/test_p20_final_review.py::test_p03_duplicate_group_schema_invalid_member_quarantined_audited
@@ -174,4 +178,4 @@ tests/test_phase2.py::test_evidence_copied_sources_not_independent
 tests/test_phase2.py::test_evidence_missing_or_single_nonprimary_rejected
 tests/test_phase2.py::test_decision_layer_immutable_append_readback_before_snapshot
 
-168 tests collected in 0.06s
+172 tests collected in 0.07s

@@ -10,7 +10,10 @@ import pytest
 
 from app.engine import ResearchSystem
 from app.fake_sheets import FakeSheetsAdapter
-from app.google_sheets import GoogleSheetsAdapter, ensure_test_spreadsheet
+from app.google_sheets import (
+    _WRITE_IDENTITY_REGISTRY, GoogleSheetsAdapter, _WriteIdentity,
+    ensure_test_spreadsheet,
+)
 from app.models import DataLayer, EntityType, ResearchLog
 from app.sheets_schema import (
     HEADERS, TEST_SPREADSHEET_TITLE, SchemaValueError, deserialize_value,
@@ -672,6 +675,60 @@ def test_write_boundary_simultaneous_mutation_cannot_bypass_to_master():
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
     assert adapter.config["allow_master"] is False
     assert adapter.config["expected_title"] == TEST_SPREADSHEET_TITLE
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+
+
+@pytest.mark.parametrize("tamper", ["setattr", "dict_plant", "object_setattr"])
+def test_write_boundary_replacing_write_identity_cannot_bypass(tamper):
+    # Nong P0: grant source is the module-private registry, not the
+    # instance. Replacing adapter._write_identity with a forged Master
+    # identity -- by setattr, __dict__ planting, or object.__setattr__ --
+    # must not let a test-mode adapter write a Master-titled sheet.
+    transport = TrackingTransport(title="ARS_MASTER")
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    forged = _WriteIdentity(allow_master=True, expected_title="ARS_MASTER")
+    if tamper == "setattr":
+        with pytest.raises(AttributeError, match="cannot be replaced"):
+            adapter._write_identity = forged
+    elif tamper == "object_setattr":
+        with pytest.raises(AttributeError, match="cannot be replaced"):
+            object.__setattr__(adapter, "_write_identity", forged)
+    else:
+        adapter.__dict__["_write_identity"] = forged
+    # Registry identity untouched by every tampering route.
+    registered = _WRITE_IDENTITY_REGISTRY[adapter]
+    assert registered.allow_master is False
+    assert registered.expected_title == TEST_SPREADSHEET_TITLE
+    assert adapter._write_identity is registered
+    assert adapter.allow_master is False
+    assert adapter.expected_title == TEST_SPREADSHEET_TITLE
+    log_row = make_log(EntityType.SERIES, "ser_1", "tamper:1").to_row()
+    with pytest.raises(Exception, match="locked title"):
+        adapter.append_logs([log_row])
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+
+
+def test_write_boundary_registry_identity_survives_all_tampering():
+    transport = TrackingTransport(title="ARS_MASTER")
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    original = _WRITE_IDENTITY_REGISTRY[adapter]
+    forged = _WriteIdentity(allow_master=True, expected_title="ARS_MASTER")
+    adapter.__dict__["_write_identity"] = forged
+    adapter.__dict__["allow_master"] = True
+    adapter.__dict__["expected_title"] = "ARS_MASTER"
+    for setter in (setattr, object.__setattr__):
+        with pytest.raises(AttributeError):
+            setter(adapter, "_write_identity", forged)
+    assert _WRITE_IDENTITY_REGISTRY[adapter] is original
+    assert adapter.config == {
+        "spreadsheet_id": "master-id",
+        "expected_title": TEST_SPREADSHEET_TITLE,
+        "allow_master": False,
+        "schema_version": adapter.schema_version}
     with pytest.raises(Exception, match="locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0

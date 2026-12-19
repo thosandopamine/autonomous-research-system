@@ -230,3 +230,18 @@ test mode có thể giả grant Master. Đã sửa:
 
 Test: 167 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
 đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
+
+### Re-review: thay `_write_identity`
+
+Nong FAIL tiếp vì `_write_identity` còn là instance attribute thay được
+bằng identity Master giả. Đã chuyển nguồn grant vào module-private
+`WeakKeyDictionary` registry đăng ký tại constructor; mọi đường ghi chỉ
+đọc identity từ registry (thiếu đăng ký = fail closed),
+`_write_identity`/`allow_master`/`expected_title`/`config` là view
+read-only suy từ registry, tamper bằng setattr/__dict__/object.__setattr__
+đều không đổi grant và 0 transport write (regression test mới).
+`ensure_test_spreadsheet()` header writes gated trên identity đã đăng ký;
+`_create_test_spreadsheet()` chỉ tạo đúng title test v2.
+
+Test: 171 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
+đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.

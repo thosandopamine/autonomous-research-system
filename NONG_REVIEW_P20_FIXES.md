@@ -210,3 +210,36 @@ Kết quả: `.venv/bin/python -m pytest -q` → **167 passed, 1 skipped**
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## Vòng sửa: thay `_write_identity` (Nong P0, re-review commit 593746a+)
+
+Nong FAIL tiếp vì `adapter._write_identity` là instance attribute có thể
+thay bằng `_WriteIdentity(allow_master=True, expected_title="ARS_MASTER")`.
+Đã sửa:
+
+- Nguồn identity/grant chuyển khỏi instance: module-private
+  `WeakKeyDictionary` registry (`_WRITE_IDENTITY_REGISTRY`, kèm lock) đăng
+  ký tại constructor, key là adapter instance (hashable/weakref-able mặc
+  định, không `__eq__`/`__slots__` tùy biến). Entry tự mất khi adapter bị
+  thu hồi.
+- `_guard_write()` và mọi đường ghi (`append_logs`, `upsert_snapshot`)
+  chỉ đọc identity từ registry qua `_locked_identity()`; thiếu đăng ký
+  thì fail closed. `allow_master`/`expected_title`/`config` đều suy từ
+  registry. `_write_identity` chỉ còn property read-only suy từ registry:
+  gán qua `setattr`/`object.__setattr__` raise `AttributeError`, plant
+  `__dict__['_write_identity']` không shadow được data descriptor và
+  không ảnh hưởng guard.
+- `ensure_test_spreadsheet()`: header-init writes gated trên identity đã
+  đăng ký (test mode, đúng title v2); `_create_test_spreadsheet()` fail
+  closed với mọi title khác `ARS_PHASE2_INTEGRATION_TEST_V2`.
+- Regression mới: `test_write_boundary_replacing_write_identity_cannot_bypass`
+  (3 cách tamper: setattr / __dict__ plant / object.__setattr__; cả
+  `append_logs` lẫn `upsert_snapshot` bị từ chối, `write_calls == 0`,
+  registry identity nguyên vẹn) và
+  `test_write_boundary_registry_identity_survives_all_tampering`.
+
+Kết quả: `.venv/bin/python -m pytest -q` → **171 passed, 1 skipped**
+(skip = contract Sheets thật, chờ duyệt). Chi tiết: `TEST_OUTPUT_P20.txt`.
+
+Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
+spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.

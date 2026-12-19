@@ -16,10 +16,12 @@ Guardrails:
   expected_title == MASTER_SPREADSHEET_TITLE (ARS_MASTER). Any other
   expected_title is refused at construction, before any transport call,
   and _guard_write re-validates identity + actual title before writing.
-  Identity/grant are locked at construction in a frozen _WriteIdentity;
-  public allow_master/expected_title are read-only properties reflecting
-  that locked identity, so post-construction mutation (including setting
-  both together) cannot widen the grant. The v1 test spreadsheet is
+  Identity/grant are locked at construction in a frozen _WriteIdentity
+  held in a module-private WeakKeyDictionary registry keyed by the
+  adapter instance -- never in an assignable instance attribute. Every
+  write path reads identity only from that registry, so replacing
+  adapter._write_identity (setattr, __dict__ planting, object.__setattr__)
+  or flipping public allow_master/expected_title cannot widen the grant. The v1 test spreadsheet is
   never reused or repaired. Automated tests therefore cannot write a
   Master sheet by relabelling expected_title.
 - Schema mismatch (missing/extra tabs, wrong headers) raises
@@ -30,6 +32,8 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -136,9 +140,9 @@ class CliSheetsTransport:
 class _WriteIdentity:
     """Write grant locked at adapter construction (Nong P0).
 
-    _guard_write decides ONLY from this frozen identity, never from the
-    public mutable-looking attributes. allow_master/expected_title on the
-    adapter are read-only properties reflecting this object.
+    Instances live only in the module-private registry below, keyed by
+    adapter. _guard_write decides ONLY from the registered identity,
+    never from any instance attribute.
     """
 
     allow_master: bool
@@ -158,6 +162,26 @@ class _WriteIdentity:
                 f"expected_title={self.expected_title!r}) is not a "
                 f"canonical grant; required locked title is "
                 f"{self.required_title!r}")
+
+
+# Module-private write-identity registry (Nong P0): the grant source of
+# truth is NOT an instance attribute. Keyed weakly by adapter instance,
+# so entries vanish with the adapter; nothing assignable on the instance
+# (including _write_identity itself) can replace the registered grant.
+_WRITE_IDENTITY_REGISTRY: "weakref.WeakKeyDictionary[GoogleSheetsAdapter, _WriteIdentity]" = (
+    weakref.WeakKeyDictionary())
+_WRITE_IDENTITY_LOCK = threading.Lock()
+
+
+def _locked_identity(adapter: "GoogleSheetsAdapter") -> _WriteIdentity:
+    """Registered write identity for adapter; fail closed if absent
+    (e.g. an unregistered copy), never fall back to instance state."""
+    with _WRITE_IDENTITY_LOCK:
+        identity = _WRITE_IDENTITY_REGISTRY.get(adapter)
+    if identity is None:
+        raise StoreError(
+            "refusing to write: adapter has no registered write identity")
+    return identity
 
 
 class GoogleSheetsAdapter:
@@ -190,20 +214,34 @@ class GoogleSheetsAdapter:
                    f"expected_title={MASTER_SPREADSHEET_TITLE!r}"))
         self.spreadsheet_id = spreadsheet_id
         self.transport = transport or CliSheetsTransport()
-        # P0: lock identity/grant NOW. Every write path verifies against
-        # this frozen object only; public attributes below are read-only
-        # views and cannot widen the grant after construction.
-        self._write_identity = _WriteIdentity(
-            allow_master=allow_master, expected_title=expected_title)
+        # P0: register identity/grant in the module-private registry NOW.
+        # It is deliberately NOT stored on the instance: replacing
+        # adapter._write_identity afterwards cannot affect any write path.
+        with _WRITE_IDENTITY_LOCK:
+            _WRITE_IDENTITY_REGISTRY[self] = _WriteIdentity(
+                allow_master=allow_master, expected_title=expected_title)
         self._metadata: dict | None = None
         self._schema_checked = False
         self._cache: dict[str, list[tuple[int, dict]]] = {}
         self.schema_version = SCHEMA_VERSION
 
-    # -- locked write identity (read-only public views) -----------------------
+    # -- locked write identity (read-only views over the registry) ----------
+    @property
+    def _write_identity(self) -> _WriteIdentity:
+        # Read-only view derived from the registry. Assigning to it is
+        # refused, and even planting __dict__['_write_identity'] cannot
+        # shadow this data descriptor or influence _guard_write.
+        return _locked_identity(self)
+
+    @_write_identity.setter
+    def _write_identity(self, value) -> None:
+        raise AttributeError(
+            "write identity is registered at construction and cannot be "
+            "replaced; create a new adapter with the explicit grant")
+
     @property
     def allow_master(self) -> bool:
-        return self._write_identity.allow_master
+        return _locked_identity(self).allow_master
 
     @allow_master.setter
     def allow_master(self, value) -> None:
@@ -213,7 +251,7 @@ class GoogleSheetsAdapter:
 
     @property
     def expected_title(self) -> str:
-        return self._write_identity.expected_title
+        return _locked_identity(self).expected_title
 
     @expected_title.setter
     def expected_title(self, value) -> None:
@@ -226,8 +264,8 @@ class GoogleSheetsAdapter:
         # Adapter config/metadata (no credentials, ever). Fresh copy from
         # the locked identity; mutating it cannot affect the grant.
         return {"spreadsheet_id": self.spreadsheet_id,
-                "expected_title": self._write_identity.expected_title,
-                "allow_master": self._write_identity.allow_master,
+                "expected_title": _locked_identity(self).expected_title,
+                "allow_master": _locked_identity(self).allow_master,
                 "schema_version": self.schema_version}
 
     @config.setter
@@ -279,11 +317,10 @@ class GoogleSheetsAdapter:
         self._schema_checked = True
 
     def _guard_write(self) -> None:
-        # P0: decide ONLY from the identity locked at construction.
-        # Public allow_master/expected_title are read-only views; even
-        # tampering with instance __dict__ entries under those names
-        # cannot change this decision.
-        identity = self._write_identity
+        # P0: decide ONLY from the registry identity locked at
+        # construction. No instance attribute -- public names or
+        # _write_identity itself, however planted -- is consulted.
+        identity = _locked_identity(self)
         identity.validate()
         # Schema mismatch refuses writes and is never auto-fixed, Master
         # included.
@@ -384,6 +421,11 @@ class GoogleSheetsAdapter:
 
 
 def _create_test_spreadsheet(transport: SheetsTransport, title: str) -> dict:
+    # Fail closed: creation path only ever creates the test v2 identity.
+    if title != TEST_SPREADSHEET_TITLE:
+        raise ValueError(
+            f"refusing to create spreadsheet titled {title!r}: only "
+            f"{TEST_SPREADSHEET_TITLE!r} may be created here")
     body = {
         "properties": {"title": title},
         "sheets": [
@@ -464,6 +506,14 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
 
     adapter = GoogleSheetsAdapter(spreadsheet_id, transport=transport,
                                   expected_title=title)
+    # Header-initialization writes below are gated on the registered
+    # identity: test mode only, never a Master grant.
+    _identity = _locked_identity(adapter)
+    _identity.validate()
+    if _identity.allow_master or _identity.expected_title != title:
+        raise StoreError(
+            "refusing header writes: registered identity is not the "
+            "test v2 grant")
     if adapter.title == title and sorted(adapter.sheet_titles()) == sorted(TABLES):
         # A v2 test spreadsheet interrupted during creation may have
         # canonical tabs with empty header rows: initialize those. Non-empty
