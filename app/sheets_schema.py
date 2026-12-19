@@ -18,6 +18,10 @@ from .storage_contracts import (  # noqa: F401  (re-export)
 # headers, partial mock data) is never reused or repaired.
 TEST_SPREADSHEET_TITLE = "ARS_PHASE2_INTEGRATION_TEST_V2"
 LEGACY_TEST_SPREADSHEET_TITLE = "ARS_PHASE2_INTEGRATION_TEST"
+# Canonical Master identity. Reaching it requires BOTH allow_master=True
+# AND expected_title == MASTER_SPREADSHEET_TITLE (explicit, separate grant);
+# no other title is writable in either mode.
+MASTER_SPREADSHEET_TITLE = "ARS_MASTER"
 SCHEMA_VERSION = 2
 
 _BASE_SNAPSHOT_HEADERS = [

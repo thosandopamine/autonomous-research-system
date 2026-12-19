@@ -188,3 +188,27 @@ Chưa thật: ghi Sheets sau P2.0, Master, Claude thật, nguồn thật, auth u
    mock, báo cáo bằng chứng.
 3. Gate A đạt + Nong review → Gate B: Master read-only, trình Káo; ghi
    Master cần Káo duyệt riêng, tường minh.
+
+## FAIL re-review — write boundary identity lock (đợt mới nhất)
+
+Nong FAIL vì `GoogleSheetsAdapter(expected_title=...)` tùy ý: trùng title
+Master thì `_guard_write()` vẫn cho ghi dù `allow_master=False`. Đã sửa,
+không đổi kiến trúc, không ghi Sheets thật, không đụng Master:
+
+- `MASTER_SPREADSHEET_TITLE="ARS_MASTER"` là hằng số canonical
+  (`app/sheets_schema.py`).
+- `allow_master=False` khóa `expected_title` đúng
+  `ARS_PHASE2_INTEGRATION_TEST_V2`; title khác bị từ chối khi khởi tạo,
+  trước mọi transport call/write.
+- Master chỉ qua cấp quyền riêng: `allow_master=True` **và**
+  `expected_title=MASTER_SPREADSHEET_TITLE`; `_guard_write()` re-validate
+  identity đã khóa + title thật ở cả hai mode.
+- `ensure_test_spreadsheet()` chỉ nhận đúng test v2 title, từ chối
+  `ARS_MASTER`/title khác trước mọi transport call/write.
+- Duplicate persisted `(entity_type, entity_id, seq)` toàn nhóm invalid,
+  không canonical survivor; thành viên nhóm trùng đồng thời sai schema
+  vẫn quarantine/audit đầy đủ với cả hai reason.
+
+Test: 164 passed, 1 skipped (contract Sheets thật chờ duyệt), thêm 10
+case write-boundary/duplicate-seq. Gate A vẫn đóng, chờ Nong duyệt lại;
+Gate B/Master vẫn cần Káo duyệt riêng, tường minh.

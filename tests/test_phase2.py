@@ -119,8 +119,10 @@ def test_write_guard_refuses_non_test_title():
         adapter.append_logs([{"dedupe_key": "x"}])
     with pytest.raises(StoreError):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1"})
-    # Explicit allow_master is the only way past the guard.
-    master = make_adapter(FakeTransport(title="ARS_MASTER"), allow_master=True)
+    # Master requires the separate explicit grant: allow_master=True AND
+    # the canonical Master expected_title together.
+    master = make_adapter(FakeTransport(title="ARS_MASTER"),
+                          allow_master=True, expected_title="ARS_MASTER")
     master.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert master.get_snapshot("SERIES", "ser_1")["title"] == "T"
 

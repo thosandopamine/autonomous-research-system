@@ -130,3 +130,49 @@ Chưa tuyên bố real Sheets integration hoàn thành.
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## FAIL re-review fixes — write boundary (đợt mới nhất, chờ Nong duyệt lại)
+
+- **Write boundary identity lock:** `expected_title` không còn do caller
+  tùy ý chọn. Hằng số canonical mới `MASTER_SPREADSHEET_TITLE="ARS_MASTER"`
+  (`app/sheets_schema.py`). `allow_master=False` khóa đúng
+  `TEST_SPREADSHEET_TITLE=ARS_PHASE2_INTEGRATION_TEST_V2` — truyền
+  `expected_title="ARS_MASTER"` (hay bất kỳ title khác) bị `ValueError`
+  ngay khi khởi tạo adapter, trước mọi transport call/write. Master chỉ
+  qua đường cấp quyền riêng rõ ràng: `allow_master=True` **và**
+  `expected_title=MASTER_SPREADSHEET_TITLE` cùng lúc; thiếu một trong hai
+  đều bị từ chối. `_guard_write()` kiểm tra lại identity đã khóa trước
+  mọi transport call (chống sửa `expected_title` sau khởi tạo) và yêu cầu
+  title thật của spreadsheet khớp đúng identity ở cả hai mode.
+  `ResearchSystem.from_google_sheets` truyền identity canonical theo
+  `allow_master`.
+- **`ensure_test_spreadsheet()`** chỉ chấp nhận đúng
+  `TEST_SPREADSHEET_TITLE`; title khác (vd `ARS_MASTER`) bị `ValueError`
+  trước mọi transport call/write — Master không bao giờ được tạo/tái dùng
+  qua đường test.
+- **Duplicate seq group:** duplicate persisted
+  `(entity_type, entity_id, seq)` toàn nhóm invalid + quarantine, không
+  canonical survivor, child không verified qua parent thuộc nhóm trùng.
+- **Duplicate group + schema-invalid member:** thành viên nhóm trùng đồng
+  thời sai schema vẫn bị quarantine/audit đầy đủ cùng toàn nhóm, reason
+  ghi cả hai (`duplicate_seq;invalid_schema:...`) — trước đây thành viên
+  này lọt khỏi `quarantined_logs` vì reason schema che mất duplicate.
+  Duplicate membership được track riêng khỏi schema validity trong
+  `list_verified_logs`.
+- Test mới (10 case): `test_write_boundary_master_title_refused_without_allow_master`,
+  `test_write_boundary_arbitrary_expected_title_refused` (4 case),
+  `test_write_boundary_master_requires_both_grants`,
+  `test_write_boundary_mutated_expected_title_guard_refuses_no_write`,
+  `test_write_boundary_ensure_test_spreadsheet_refuses_master_title`,
+  `test_p03_duplicate_persisted_seq_group_all_invalid_no_survivor`,
+  `test_p03_duplicate_group_schema_invalid_member_quarantined_audited`.
+  Các test write-boundary dùng `TrackingTransport` đếm mọi transport call
+  (kể cả read) và assert = 0 khi bị từ chối. Một test cũ
+  (`test_write_guard_refuses_non_test_title`) được cập nhật để dùng đúng
+  đường cấp quyền Master hai điều kiện.
+
+Kết quả: `.venv/bin/python -m pytest -q` → **164 passed, 1 skipped**
+(skip = contract Sheets thật, chờ duyệt). Chi tiết: `TEST_OUTPUT_P20.txt`.
+
+Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
+spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.

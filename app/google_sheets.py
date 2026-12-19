@@ -9,10 +9,15 @@ No credentials live in code or config either way.
 
 Guardrails:
 - An explicit spreadsheet_id is required.
-- Writes are refused unless the spreadsheet title is the Phase 2 test v2
-  title (ARS_PHASE2_INTEGRATION_TEST_V2) or allow_master=True is set
-  explicitly. The v1 test spreadsheet is never reused or repaired.
-  (default False). Automated tests therefore cannot write a Master sheet.
+- Write boundary is locked to canonical identities, never caller-chosen:
+  with allow_master=False (default) expected_title must be exactly the
+  Phase 2 test v2 title (ARS_PHASE2_INTEGRATION_TEST_V2); the Master sheet
+  is reachable only via the separate explicit grant allow_master=True AND
+  expected_title == MASTER_SPREADSHEET_TITLE (ARS_MASTER). Any other
+  expected_title is refused at construction, before any transport call,
+  and _guard_write re-validates identity + actual title before writing.
+  The v1 test spreadsheet is never reused or repaired. Automated tests
+  therefore cannot write a Master sheet by relabelling expected_title.
 - Schema mismatch (missing/extra tabs, wrong headers) raises
   SchemaMismatchError; the adapter never auto-fixes spreadsheet structure.
 """
@@ -28,8 +33,8 @@ from .storage_contracts import (
     TRANSPORT_TIMEOUT_SECONDS, DuplicateDedupeError, StoreError,
 )
 from .sheets_schema import (
-    HEADERS, LEGACY_TEST_SPREADSHEET_TITLE, SCHEMA_VERSION, TABLES,
-    TEST_SPREADSHEET_TITLE,
+    HEADERS, LEGACY_TEST_SPREADSHEET_TITLE, MASTER_SPREADSHEET_TITLE,
+    SCHEMA_VERSION, TABLES, TEST_SPREADSHEET_TITLE,
     SchemaMismatchError, dict_to_row, last_column, row_to_dict,
     validate_headers,
 )
@@ -132,6 +137,22 @@ class GoogleSheetsAdapter:
                  allow_master: bool = False):
         if not spreadsheet_id:
             raise ValueError("explicit spreadsheet_id is required")
+        # Write boundary (Nong FAIL): expected_title is NOT caller-chosen.
+        # allow_master=False locks to the test v2 identity; Master requires
+        # the separate explicit grant allow_master=True together with the
+        # canonical Master title. Refuse before any transport call/write.
+        required_title = (MASTER_SPREADSHEET_TITLE if allow_master
+                          else TEST_SPREADSHEET_TITLE)
+        if expected_title != required_title:
+            raise ValueError(
+                f"expected_title {expected_title!r} refused: "
+                + (f"allow_master=True requires expected_title="
+                   f"{MASTER_SPREADSHEET_TITLE!r} (canonical Master identity)"
+                   if allow_master else
+                   f"allow_master=False locks writes to "
+                   f"{TEST_SPREADSHEET_TITLE!r}; Master requires the "
+                   "separate explicit grant allow_master=True with "
+                   f"expected_title={MASTER_SPREADSHEET_TITLE!r}"))
         self.spreadsheet_id = spreadsheet_id
         self.transport = transport or CliSheetsTransport()
         self.expected_title = expected_title
@@ -191,16 +212,26 @@ class GoogleSheetsAdapter:
         self._schema_checked = True
 
     def _guard_write(self) -> None:
+        # Defense in depth: re-validate the locked identity in case the
+        # adapter attributes were mutated after construction. This check
+        # runs before any transport call.
+        required_title = (MASTER_SPREADSHEET_TITLE if self.allow_master
+                          else TEST_SPREADSHEET_TITLE)
+        if self.expected_title != required_title:
+            raise StoreError(
+                f"refusing to write: expected_title "
+                f"{self.expected_title!r} does not match the locked "
+                f"identity {required_title!r} for "
+                f"allow_master={self.allow_master}")
         # Schema mismatch refuses writes and is never auto-fixed, Master
         # included.
         self.ensure_schema()
-        if self.allow_master:
-            return
         if self.title != self.expected_title:
             raise StoreError(
                 f"refusing to write spreadsheet titled {self.title!r}: "
-                f"expected test title {self.expected_title!r} "
-                "(set allow_master=True explicitly for a Master sheet)")
+                f"expected locked title {self.expected_title!r} "
+                "(Master requires allow_master=True with "
+                f"expected_title={MASTER_SPREADSHEET_TITLE!r})")
 
     # -- table reads (cached; invalidated by own writes) ----------------------
     def _read_table(self, tab: str) -> list[tuple[int, dict]]:
@@ -332,10 +363,18 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
     structure is reported via SchemaMismatchError, never auto-fixed.
     Returns {spreadsheet_id, title, url, created, identity_source}.
     """
+    # Write boundary (Nong FAIL): the test-spreadsheet path accepts ONLY
+    # the canonical test v2 title. Any other title (Master included) is
+    # refused before any transport call/write; Master is never created or
+    # reused through this function.
     if title == LEGACY_TEST_SPREADSHEET_TITLE:
         raise ValueError(
             "legacy v1 test spreadsheet must never be reused or repaired; "
             f"use {TEST_SPREADSHEET_TITLE}")
+    if title != TEST_SPREADSHEET_TITLE:
+        raise ValueError(
+            f"ensure_test_spreadsheet refuses title {title!r}: only "
+            f"{TEST_SPREADSHEET_TITLE!r} is accepted")
     transport = transport or CliSheetsTransport()
     config_path = Path(config_path) if config_path else None
 

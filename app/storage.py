@@ -199,14 +199,26 @@ class ResearchStore:
 
         seq_counts = Counter(
             key for key in (_seq_key(row) for row in all_rows) if key)
+        # Duplicate membership is tracked separately from schema validity:
+        # a duplicate-group member that is ALSO schema-invalid must still
+        # be quarantined/audited as a group member (full group, no member
+        # silently dropped from the audit), with both reasons recorded.
+        duplicate_reasons: dict[int, list[str]] = {}
         for index, row in enumerate(all_rows):
-            problem = self._validate_log_row(row)
+            reasons = []
             if log_id_counts.get(row.get("log_id"), 0) > 1:
-                problem = problem or "duplicate_log_id"
-            elif dedupe_counts.get(row.get("dedupe_key"), 0) > 1:
-                problem = problem or "duplicate_dedupe_key"
-            elif seq_counts.get(_seq_key(row), 0) > 1:
-                problem = problem or "duplicate_seq"
+                reasons.append("duplicate_log_id")
+            if dedupe_counts.get(row.get("dedupe_key"), 0) > 1:
+                reasons.append("duplicate_dedupe_key")
+            if seq_counts.get(_seq_key(row), 0) > 1:
+                reasons.append("duplicate_seq")
+            if reasons:
+                duplicate_reasons[index] = reasons
+            problem = self._validate_log_row(row)
+            if reasons:
+                duplicate_problem = "+".join(reasons)
+                problem = (f"{duplicate_problem};{problem}" if problem
+                           else duplicate_problem)
             if problem is not None:
                 problems[index] = problem
         # Parent must be verified, not merely present. Resolve recursively
@@ -256,7 +268,7 @@ class ResearchStore:
             for index, row in enumerate(all_rows)
             if index in problems
             and (row.get("data_layer") == DataLayer.DECISION.value
-                 or problems[index].startswith("duplicate_"))]
+                 or index in duplicate_reasons)]
         self.quarantined_logs = quarantined
         for index, row in enumerate(all_rows):
             problem = problems.get(index)

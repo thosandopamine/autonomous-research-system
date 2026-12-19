@@ -24,6 +24,7 @@ from .models import (
 from .modules import (
     MODULES, MockClaudeResearchAdapter, MuOrchestrator, PermissionDenied,
 )
+from .sheets_schema import MASTER_SPREADSHEET_TITLE, TEST_SPREADSHEET_TITLE
 from .sqlite_ops import OperationalStore
 from .storage import ResearchStore
 
@@ -154,11 +155,15 @@ class ResearchSystem:
     def from_google_sheets(cls, spreadsheet_id: str, data_dir: str | Path,
                            allow_master: bool = False) -> "ResearchSystem":
         """Phase 2: real Google Sheets (test spreadsheet by default;
-        allow_master must be set explicitly for a Master sheet).
+        Master requires the separate explicit grant allow_master=True,
+        which locks expected_title to the canonical Master identity).
         Claude remains Mock in Phase 2; all data stays data_origin=mock."""
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
-        adapter = GoogleSheetsAdapter(spreadsheet_id, allow_master=allow_master)
+        adapter = GoogleSheetsAdapter(
+            spreadsheet_id, allow_master=allow_master,
+            expected_title=(MASTER_SPREADSHEET_TITLE if allow_master
+                            else TEST_SPREADSHEET_TITLE))
         adapter.ensure_schema()
         ops = OperationalStore(data_dir / "operational.sqlite3")
         system = cls(adapter, ops)

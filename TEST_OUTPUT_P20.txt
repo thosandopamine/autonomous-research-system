@@ -1,8 +1,8 @@
 $ .venv/bin/python -m pytest -q
-..s..................................................................... [ 46%]
-........................................................................ [ 92%]
-...........                                                              [100%]
-154 passed, 1 skipped in 2.40s
+..s..................................................................... [ 43%]
+........................................................................ [ 87%]
+.....................                                                    [100%]
+164 passed, 1 skipped in 2.41s
 
 $ .venv/bin/python -m pytest --collect-only -q
 tests/test_p20_contracts.py::test_both_adapters_implement_contract
@@ -121,6 +121,16 @@ tests/test_p20_final_review.py::test_p13_stored_log_wrong_structure_payload_not_
 tests/test_p20_final_review.py::test_p13_stored_log_wrong_structure_payload_not_verified[{"snapshot": {"score": NaN}}]
 tests/test_p20_final_review.py::test_p13_stored_log_wrong_structure_payload_not_verified[{"snapshot": {"score": 1e999}}]
 tests/test_p20_final_review.py::test_p13_log_payload_nonfinite_rejected_before_write
+tests/test_p20_final_review.py::test_write_boundary_master_title_refused_without_allow_master
+tests/test_p20_final_review.py::test_write_boundary_arbitrary_expected_title_refused[ARS_MASTER]
+tests/test_p20_final_review.py::test_write_boundary_arbitrary_expected_title_refused[ARS_PHASE2_INTEGRATION_TEST]
+tests/test_p20_final_review.py::test_write_boundary_arbitrary_expected_title_refused[anything-else]
+tests/test_p20_final_review.py::test_write_boundary_arbitrary_expected_title_refused[]
+tests/test_p20_final_review.py::test_write_boundary_master_requires_both_grants
+tests/test_p20_final_review.py::test_write_boundary_mutated_expected_title_guard_refuses_no_write
+tests/test_p20_final_review.py::test_write_boundary_ensure_test_spreadsheet_refuses_master_title
+tests/test_p20_final_review.py::test_p03_duplicate_persisted_seq_group_all_invalid_no_survivor
+tests/test_p20_final_review.py::test_p03_duplicate_group_schema_invalid_member_quarantined_audited
 tests/test_phase1.py::test_batch_write_and_readback
 tests/test_phase1.py::test_partial_batch_failure_recovers_without_duplicates
 tests/test_phase1.py::test_timeout_before_commit
@@ -161,4 +171,4 @@ tests/test_phase2.py::test_evidence_copied_sources_not_independent
 tests/test_phase2.py::test_evidence_missing_or_single_nonprimary_rejected
 tests/test_phase2.py::test_decision_layer_immutable_append_readback_before_snapshot
 
-155 tests collected in 0.06s
+165 tests collected in 0.13s

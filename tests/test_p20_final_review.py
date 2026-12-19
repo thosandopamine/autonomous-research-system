@@ -543,3 +543,140 @@ def test_p13_log_payload_nonfinite_rejected_before_write(system):
     with pytest.raises((ValueError, VerificationError)):
         system.store.append_log_verified(log)
     assert system.adapter.find_log_by_dedupe("nonfinite:1") is None
+
+
+# -- Nong FAIL re-review: write boundary identity lock -------------------------
+class TrackingTransport(CountingTransport):
+    """Counts EVERY transport call, reads included."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.calls = 0
+
+    def get_spreadsheet(self, *args, **kwargs):
+        self.calls += 1
+        return super().get_spreadsheet(*args, **kwargs)
+
+    def get_values(self, *args, **kwargs):
+        self.calls += 1
+        return super().get_values(*args, **kwargs)
+
+    def append_values(self, *args, **kwargs):
+        self.calls += 1
+        return super().append_values(*args, **kwargs)
+
+    def update_values(self, *args, **kwargs):
+        self.calls += 1
+        return super().update_values(*args, **kwargs)
+
+    def batch_update(self, *args, **kwargs):
+        self.calls += 1
+        return super().batch_update(*args, **kwargs)
+
+    def create_spreadsheet(self, *args, **kwargs):
+        self.calls += 1
+        return super().create_spreadsheet(*args, **kwargs)
+
+    def find_spreadsheet_by_title(self, *args, **kwargs):
+        self.calls += 1
+        return super().find_spreadsheet_by_title(*args, **kwargs)
+
+
+def test_write_boundary_master_title_refused_without_allow_master():
+    # Nong FAIL: relabelling expected_title="ARS_MASTER" must not let an
+    # allow_master=False adapter write a Master-titled spreadsheet.
+    transport = TrackingTransport(title="ARS_MASTER")
+    with pytest.raises(ValueError, match="allow_master=False locks"):
+        GoogleSheetsAdapter("master-id", transport=transport,
+                            expected_title="ARS_MASTER",
+                            allow_master=False)
+    assert transport.calls == 0
+    assert transport.write_calls == 0
+
+
+@pytest.mark.parametrize("bad_title", [
+    "ARS_MASTER", "ARS_PHASE2_INTEGRATION_TEST", "anything-else", ""])
+def test_write_boundary_arbitrary_expected_title_refused(bad_title):
+    transport = TrackingTransport(title=bad_title)
+    with pytest.raises(ValueError):
+        GoogleSheetsAdapter("some-id", transport=transport,
+                            expected_title=bad_title, allow_master=False)
+    assert transport.calls == 0
+    assert transport.write_calls == 0
+
+
+def test_write_boundary_master_requires_both_grants():
+    # allow_master=True alone (default test expected_title) is refused.
+    transport = TrackingTransport(title="ARS_MASTER")
+    with pytest.raises(ValueError, match="allow_master=True requires"):
+        GoogleSheetsAdapter("master-id", transport=transport,
+                            allow_master=True)
+    assert transport.calls == 0
+    # Both grants together are the only Master path (fake transport only).
+    master = GoogleSheetsAdapter("master-id", transport=transport,
+                                 allow_master=True,
+                                 expected_title="ARS_MASTER")
+    master.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert master.get_snapshot("SERIES", "ser_1")["title"] == "T"
+
+
+def test_write_boundary_mutated_expected_title_guard_refuses_no_write():
+    transport = TrackingTransport(title="ARS_MASTER")
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    adapter.expected_title = "ARS_MASTER"  # post-construction tampering
+    with pytest.raises(Exception, match="locked identity"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.calls == 0
+    assert transport.write_calls == 0
+
+
+def test_write_boundary_ensure_test_spreadsheet_refuses_master_title(
+        tmp_path):
+    transport = TrackingTransport(title="ARS_MASTER")
+    with pytest.raises(ValueError, match="only .* is accepted"):
+        ensure_test_spreadsheet(transport, tmp_path / "cfg.json",
+                                title="ARS_MASTER")
+    assert transport.calls == 0
+    assert transport.write_calls == 0
+    assert transport.created is False
+
+
+# -- Nong FAIL re-review: duplicate seq group + schema-invalid member ----------
+def test_p03_duplicate_persisted_seq_group_all_invalid_no_survivor(system):
+    sid = system.create_series("Dup seq group")
+    first = make_log(EntityType.SERIES, sid, "group:seq:1", seq=90)
+    second = make_log(EntityType.SERIES, sid, "group:seq:2", seq=90)
+    child = make_log(EntityType.SERIES, sid, "group:seq:child", seq=91,
+                     parent=first.log_id)
+    for log in (first, second, child):
+        system.adapter.inject_log_row(log.to_row())
+    with pytest.raises(VerificationError, match="duplicate_seq"):
+        system.store.list_verified_logs(EntityType.SERIES, sid)
+    quarantined = {q["dedupe_key"]: q["_quarantine_reason"]
+                   for q in system.store.quarantined_logs}
+    # Whole (entity_type, entity_id, seq) group invalid; no canonical
+    # survivor is kept as verified or as a verified parent.
+    assert quarantined["group:seq:1"] == "duplicate_seq"
+    assert quarantined["group:seq:2"] == "duplicate_seq"
+    with pytest.raises(VerificationError):
+        system.store.project_snapshot(EntityType.SERIES, sid)
+
+
+def test_p03_duplicate_group_schema_invalid_member_quarantined_audited(
+        system):
+    sid = system.create_series("Dup group schema invalid")
+    clean = make_log(EntityType.SERIES, sid, "group:mixed:clean", seq=90)
+    broken = make_log(EntityType.SERIES, sid, "group:mixed:broken", seq=90)
+    broken_row = broken.to_row()
+    broken_row["payload_json"] = "{not-json"  # schema-invalid AND duplicate
+    system.adapter.inject_log_row(clean.to_row())
+    system.adapter.inject_log_row(broken_row)
+    with pytest.raises(VerificationError, match="duplicate_seq"):
+        system.store.list_verified_logs(EntityType.SERIES, sid)
+    quarantined = {q["dedupe_key"]: q["_quarantine_reason"]
+                   for q in system.store.quarantined_logs}
+    # Full group audited: the schema-invalid member is quarantined too,
+    # with both the duplicate and schema reasons recorded.
+    assert quarantined["group:mixed:clean"] == "duplicate_seq"
+    assert "duplicate_seq" in quarantined["group:mixed:broken"]
+    assert "invalid_schema" in quarantined["group:mixed:broken"]
