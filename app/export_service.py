@@ -11,10 +11,42 @@ import io
 import json
 import sqlite3
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .models import now_iso, strict_json_loads
 from .sqlite_storage import SCHEMA_VERSION
+
+
+def safe_bundle_target(dest_dir: str | Path, entry_path) -> Path:
+    """Resolve a bundle entry path strictly inside dest_dir.
+
+    Rejects absolute paths (POSIX or Windows), drive/UNC paths,
+    backslash separators, ``..`` components, empty/self paths and
+    anything that resolves outside the destination — including
+    sibling-prefix escapes such as dest=/tmp/new-home with entry
+    ../new-home-evil/file, which a naive startswith() check allows.
+    Containment is proven with Path.relative_to() on resolved paths.
+    """
+    if not isinstance(entry_path, str) or not entry_path.strip():
+        raise ValueError(f"unsafe bundle path: {entry_path!r}")
+    if "\\" in entry_path or "\x00" in entry_path:
+        raise ValueError(f"unsafe bundle path: {entry_path!r}")
+    posix = PurePosixPath(entry_path)
+    windows = PureWindowsPath(entry_path)
+    if posix.is_absolute() or windows.is_absolute() or windows.drive:
+        raise ValueError(f"unsafe bundle path: {entry_path!r}")
+    parts = [p for p in posix.parts if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError(f"unsafe bundle path: {entry_path!r}")
+    dest = Path(dest_dir).resolve()
+    target = dest.joinpath(*parts).resolve()
+    try:
+        rel = target.relative_to(dest)
+    except ValueError:
+        raise ValueError(f"unsafe bundle path: {entry_path!r}") from None
+    if not rel.parts:  # entry resolves to the destination itself
+        raise ValueError(f"unsafe bundle path: {entry_path!r}")
+    return target
 
 TABLES = ("series", "episodes", "products", "episode_products",
           "research_log", "decision_log", "quarantine",
@@ -149,7 +181,7 @@ class ExportService:
     # credentials, live sessions and automation grants. The recipient
     # sets up a NEW owner; old sessions/grants are revoked by removal.
     SENSITIVE_TABLES = ("owner_credentials", "owner_sessions",
-                        "automation_authorizations")
+                        "automation_authorizations", "owner_login_throttle")
     _BUNDLE_EXCLUDE = ("automation_authorizations", "connection_settings")
 
     def _sanitized_db_snapshot(self) -> bytes:
@@ -208,7 +240,7 @@ class ExportService:
                         path.read_bytes()
         for name in ("requirements.txt", "requirements.lock", "run.sh",
                      "run.bat", "README.md", "ARCHITECTURE_FREEZE.md",
-                     "config.example.toml"):
+                     "config.example.toml", ".github/workflows/ci.yml"):
             path = root / name
             if path.exists():
                 files[name] = path.read_bytes()
@@ -268,18 +300,27 @@ class ExportService:
         set up a new owner). Returns install summary."""
         import hashlib
         dest = Path(dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
         zf = zipfile.ZipFile(io.BytesIO(bundle_bytes))
         manifest = json.loads(zf.read("manifest.json"))
+        # Validate EVERY entry (path containment + manifest hash)
+        # before writing anything, so a malicious entry late in the
+        # manifest cannot leave a partial install behind.
+        verified: list[tuple[Path, bytes]] = []
+        seen: set[Path] = set()
         for entry in manifest["files"]:
+            target = safe_bundle_target(dest, entry["path"])
+            if target in seen or \
+                    target == (dest.resolve() / "manifest.json"):
+                raise ValueError(f"unsafe bundle path: {entry['path']}")
+            seen.add(target)
             data = zf.read(entry["path"])
             if len(data) != entry["size_bytes"] or \
                     hashlib.sha256(data).hexdigest() != entry["sha256"]:
                 raise ValueError(
                     f"bundle file failed manifest verification: {entry['path']}")
-            target = (dest / entry["path"]).resolve()
-            if not str(target).startswith(str(dest.resolve())):
-                raise ValueError(f"unsafe bundle path: {entry['path']}")
+            verified.append((target, data))
+        dest.mkdir(parents=True, exist_ok=True)
+        for target, data in verified:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         db_path = dest / "data" / "app.sqlite3"

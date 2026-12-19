@@ -27,7 +27,7 @@ from .storage_contracts import (
 )
 
 APP_VERSION = "2.0.0-sqlite"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _TABLE_BY_TAB = {"SERIES": "series", "EPISODES": "episodes", "PRODUCTS": "products"}
 _ENTITY_BY_TAB = {"SERIES": "series", "EPISODES": "episode", "PRODUCTS": "product"}
@@ -211,6 +211,14 @@ _DDL = [
         csrf_hash TEXT NOT NULL,
         expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL)""",
+    # Login rate limit / lockout state (schema v4). Keys are
+    # 'user:<username>' and 'ip:<client_ip>'; never exported/bundled.
+    """CREATE TABLE IF NOT EXISTS owner_login_throttle (
+        throttle_key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+        window_started_at TEXT NOT NULL DEFAULT '',
+        locked_until TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS connection_settings (
         id INTEGER PRIMARY KEY CHECK (id=1),
         mode TEXT NOT NULL DEFAULT 'mock'
@@ -320,7 +328,9 @@ class SQLiteResearchStorageAdapter:
             try:
                 for stmt in _DDL:
                     cur.execute(stmt)
-                # v2 -> v3 additive columns for existing databases.
+                # v2 -> v3 additive columns; v3 -> v4 adds the
+                # owner_login_throttle table via _DDL above. Existing
+                # databases migrate forward after a pre-migration backup.
                 for table, col, ddl in (
                     ("connection_settings", "credential_present",
                      "INTEGER NOT NULL DEFAULT 0"),

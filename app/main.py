@@ -17,7 +17,7 @@ from pathlib import Path
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from .auth import AuthError, OwnerAuth
+from .auth import AuthError, LoginLockedError, OwnerAuth
 from .automation import PolicyEngine
 from .connections import ConnectionCenter, ConnectionError_
 from .backup import BackupError, BackupService
@@ -224,7 +224,15 @@ def login(request: Request, username: str = Form(...),
                     "<div class='card'>CSRF token missing or invalid. "
                     "<a href='/login'>Thử lại</a></div>", "/login")
     try:
-        session = owner_auth.login(username, password)
+        session = owner_auth.login(
+            username, password,
+            client_ip=request.client.host if request.client else "")
+    except LoginLockedError as exc:
+        resp = page("Đăng nhập bị khóa tạm thời",
+                    f"<div class='card'>{esc(exc)}</div>", "/login")
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(exc.retry_after_seconds)
+        return resp
     except AuthError as exc:
         return page("Đăng nhập thất bại", f"<div class='card'>{esc(exc)}</div>",
                     "/login")

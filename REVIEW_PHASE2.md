@@ -370,3 +370,19 @@ Kết quả: 208 passed, 1 skipped. Research vẫn mock, chưa nối Claude th�
   metric/pricing + connection flags, migration cộng cột + pre-backup).
 - Test: **218 passed, 1 skipped** (skip = contract Sheets thật cũ).
   Research vẫn mock, chưa nối Claude/nguồn thật, không chi tiền.
+
+## Vòng 2.1 review Nong (2026-12-19)
+
+- **P1 path traversal import bundle:** `safe_bundle_target()` dùng
+  `Path.relative_to()`, reject absolute/`..`/ngoài destination gồm
+  `../outside.txt`, `../new-home-evil/file`, absolute path, backslash,
+  symlink escape; validate-before-write. Regression test ở
+  `tests/test_nong_round21.py`.
+- **P2 login rate limit/lockout:** 5 sai trong 15 phút khóa 15 phút
+  theo username + IP (`owner_login_throttle`, schema v4, migration
+  v3→v4 có pre-backup), 429 + `Retry-After`, success xóa bộ đếm.
+- **P2 stale .venv:** `run.sh`/`run.bat` → `scripts/sync_deps.py` so
+  SHA-256 `requirements.lock` với stamp `.venv`, lệch thì cài lại.
+- **CI:** `.github/workflows/ci.yml` pytest trên push/PR.
+- Test: **237 passed, 1 skipped**, output đầy đủ `TEST_OUTPUT.txt`.
+  Research vẫn mock, pinned commit không đổi, không push trong vòng này.

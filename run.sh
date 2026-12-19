@@ -2,10 +2,10 @@
 # Autonomous Research System — portable runner (share = take the app).
 set -e
 cd "$(dirname "$0")"
-if [ ! -d .venv ]; then
-  python3 -m venv .venv
-  .venv/bin/pip install -r requirements.lock
-fi
+# Create .venv if needed and (re)install dependencies whenever
+# requirements.lock changed since the last successful install —
+# a stale .venv is updated, never silently reused.
+python3 scripts/sync_deps.py
 export ARS_DATA_DIR="${ARS_DATA_DIR:-$PWD/runtime}"
 mkdir -p "$ARS_DATA_DIR"
 # Bundle restore: if a bundled DB exists and runtime has none, install it.

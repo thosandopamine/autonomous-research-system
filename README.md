@@ -85,3 +85,29 @@ file đính kèm rời.
   metric/pricing + connection flags, migration cộng cột + pre-backup).
 - Test: **218 passed, 1 skipped** (skip = contract Sheets thật cũ).
   Research vẫn mock, chưa nối Claude/nguồn thật, không chi tiền.
+
+## Vòng 2.1 review Nong (2026-12-19)
+
+- **P1 — Path traversal khi import bundle đã khóa:**
+  `safe_bundle_target()` trong `app/export_service.py` dùng
+  `Path.relative_to()` trên đường dẫn đã resolve, từ chối path tuyệt
+  đối (POSIX/Windows/drive/UNC), `..`, backslash, path rỗng/trùng/
+  `manifest.json`, symlink thoát ra ngoài và sibling-prefix escape
+  (`../new-home-evil/file`). Toàn bộ entry được validate (path +
+  SHA-256 manifest) **trước khi ghi bất kỳ file nào**.
+- **P2 — Login rate limit/lockout:** 5 lần đăng nhập sai trong 15 phút
+  khóa 15 phút, theo dõi riêng theo username và client IP (bảng
+  `owner_login_throttle`, schema SQLite v4, migration từ v3 có
+  pre-migration backup). Đang khóa thì mật khẩu đúng cũng bị từ chối;
+  route `/login` trả 429 + `Retry-After`. Đăng nhập thành công xóa
+  bộ đếm; user không tồn tại vẫn tính vào lockout. Bảng throttle
+  không xuất hiện trong bundle bàn giao.
+- **P2 — `.venv` cũ được cập nhật dependency:** `run.sh`/`run.bat`
+  gọi `scripts/sync_deps.py`, so SHA-256 của `requirements.lock` với
+  stamp `.venv/.ars-requirements.sha256`; lệch thì `pip install` lại
+  rồi mới ghi stamp (install lỗi không ghi stamp, lần sau thử lại).
+- **CI:** `.github/workflows/ci.yml` chạy pytest trên mọi push/PR
+  (Python 3.11 + 3.12, dependency từ `requirements.lock`).
+- Test: **237 passed, 1 skipped** (output đầy đủ ở `TEST_OUTPUT.txt`;
+  skip = contract Sheets thật cũ). Research vẫn mock, pinned commit
+  không đổi, chưa nối Claude/nguồn thật.

@@ -16,6 +16,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SESSION_TTL_HOURS = 12
+# Login rate limit: MAX failures inside WINDOW locks the key
+# (username and client IP tracked separately) for LOCKOUT seconds.
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_LOCKOUT_SECONDS = 15 * 60
 
 
 class Principal:
@@ -37,13 +42,29 @@ class AuthError(Exception):
     pass
 
 
+class LoginLockedError(AuthError):
+    """Too many failed logins; retry after `retry_after_seconds`."""
+
+    def __init__(self, retry_after_seconds: int):
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        super().__init__(
+            "too many failed login attempts; locked, retry after "
+            f"{self.retry_after_seconds} seconds")
+
+
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
 class OwnerAuth:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path,
+                 max_login_failures: int = LOGIN_MAX_FAILURES,
+                 login_window_seconds: int = LOGIN_WINDOW_SECONDS,
+                 login_lockout_seconds: int = LOGIN_LOCKOUT_SECONDS):
         self.db_path = Path(db_path)
+        self.max_login_failures = max_login_failures
+        self.login_window_seconds = login_window_seconds
+        self.login_lockout_seconds = login_lockout_seconds
 
     def _conn(self):
         conn = sqlite3.connect(self.db_path)
@@ -79,29 +100,93 @@ class OwnerAuth:
         finally:
             conn.close()
 
-    def login(self, username: str, password: str) -> dict:
+    # -- login rate limit / lockout --------------------------------------
+    @staticmethod
+    def _throttle_keys(username: str, client_ip: str) -> list[str]:
+        keys = [f"user:{(username or '').strip().lower()}"]
+        if client_ip:
+            keys.append(f"ip:{client_ip.strip()}")
+        return keys
+
+    def _check_not_locked(self, conn, keys, now) -> None:
+        for key in keys:
+            row = conn.execute(
+                "SELECT locked_until FROM owner_login_throttle "
+                "WHERE throttle_key=?", (key,)).fetchone()
+            if row and row["locked_until"]:
+                locked_until = datetime.fromisoformat(row["locked_until"])
+                if locked_until > now:
+                    raise LoginLockedError(
+                        (locked_until - now).total_seconds())
+
+    def _record_login_failure(self, conn, keys, now) -> None:
+        for key in keys:
+            row = conn.execute(
+                "SELECT * FROM owner_login_throttle WHERE throttle_key=?",
+                (key,)).fetchone()
+            failures, window_start = 0, now
+            if row is not None and row["window_started_at"]:
+                started = datetime.fromisoformat(row["window_started_at"])
+                if now - started <= timedelta(
+                        seconds=self.login_window_seconds):
+                    failures, window_start = row["failures"], started
+            failures += 1
+            locked_until = ""
+            if failures >= self.max_login_failures:
+                locked_until = (now + timedelta(
+                    seconds=self.login_lockout_seconds)).isoformat()
+            conn.execute(
+                "INSERT INTO owner_login_throttle (throttle_key, failures, "
+                "window_started_at, locked_until, updated_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(throttle_key) DO UPDATE SET "
+                "failures=excluded.failures, "
+                "window_started_at=excluded.window_started_at, "
+                "locked_until=excluded.locked_until, "
+                "updated_at=excluded.updated_at",
+                (key, failures, window_start.isoformat(), locked_until,
+                 now.isoformat()))
+
+    def login(self, username: str, password: str,
+              client_ip: str = "") -> dict:
+        keys = self._throttle_keys(username, client_ip)
+        now = datetime.now(timezone.utc)
         conn = self._conn()
         try:
+            # Locked keys are refused before any password check, even
+            # with the correct password, until the lockout expires.
+            self._check_not_locked(conn, keys, now)
             row = conn.execute(
                 "SELECT * FROM owner_credentials WHERE username=?",
                 ((username or "").strip(),)).fetchone()
             if row is None:
+                # Dummy scrypt so unknown users cost the same as a
+                # wrong password (no username enumeration by timing),
+                # and the attempt still counts toward the lockout.
+                hashlib.scrypt((password or "").encode(),
+                               salt=b"\x00" * 16, n=2**14, r=8, p=1)
+                self._record_login_failure(conn, keys, now)
+                conn.commit()
                 raise AuthError("invalid username or password")
             digest = hashlib.scrypt(
                 (password or "").encode(),
                 salt=bytes.fromhex(row["salt_hex"]), n=2**14, r=8, p=1)
             if not hmac.compare_digest(digest.hex(), row["password_hash_hex"]):
+                self._record_login_failure(conn, keys, now)
+                conn.commit()
                 raise AuthError("invalid username or password")
+            # Success clears the failure counters for both keys.
+            conn.executemany(
+                "DELETE FROM owner_login_throttle WHERE throttle_key=?",
+                [(k,) for k in keys])
             session_token = secrets.token_urlsafe(32)
             csrf_token = secrets.token_urlsafe(32)
-            expires = datetime.now(timezone.utc) + timedelta(
-                hours=SESSION_TTL_HOURS)
+            expires = now + timedelta(hours=SESSION_TTL_HOURS)
             conn.execute(
                 "INSERT INTO owner_sessions (token_hash, username, "
                 "csrf_hash, expires_at, created_at) VALUES (?,?,?,?,?)",
                 (_hash_token(session_token), row["username"],
                  _hash_token(csrf_token), expires.isoformat(),
-                 datetime.now(timezone.utc).isoformat()))
+                 now.isoformat()))
             conn.commit()
             return {"username": row["username"],
                     "session_token": session_token, "csrf_token": csrf_token,

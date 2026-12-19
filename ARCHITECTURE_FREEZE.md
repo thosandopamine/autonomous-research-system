@@ -172,3 +172,21 @@ Phase 3 nguồn thật/Phase 4 Claude thật nối sau qua ResearchTask/Result.
   metric/pricing + connection flags, migration cộng cột + pre-backup).
 - Test: **218 passed, 1 skipped** (skip = contract Sheets thật cũ).
   Research vẫn mock, chưa nối Claude/nguồn thật, không chi tiền.
+
+## Vòng 2.1 review Nong (2026-12-19)
+
+- **Bundle import chống path traversal (P1):** containment chứng minh
+  bằng `Path.relative_to()` trên path đã resolve trong
+  `safe_bundle_target()`; từ chối absolute/drive/UNC/`..`/backslash/
+  rỗng/trùng/`manifest.json`/symlink escape/sibling-prefix. Validate
+  toàn bộ manifest trước khi ghi file đầu tiên.
+- **Login lockout (P2):** 5 sai/15 phút → khóa 15 phút theo username
+  và client IP, lưu bền vững ở `owner_login_throttle` (schema v4);
+  `/login` trả 429 + `Retry-After`; success xóa bộ đếm; throttle
+  không vào bundle.
+- **Dependency sync (P2):** runner so hash `requirements.lock` với
+  stamp trong `.venv` qua `scripts/sync_deps.py`; `.venv` cũ được
+  cập nhật thay vì dùng tiếp âm thầm.
+- **CI:** GitHub Actions chạy pytest trên push/PR.
+- Test: **237 passed, 1 skipped** (`TEST_OUTPUT.txt`). Research mock,
+  pinned commit không đổi.

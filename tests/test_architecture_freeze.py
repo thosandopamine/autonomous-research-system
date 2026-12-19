@@ -104,7 +104,7 @@ def test_exports_csv_excel_json_report(system):
     system.start_from_keyword("=SUM(A1:A2) Tết")
     svc = ExportService(system.adapter.db_path)
     payload = json.loads(svc.export_json())
-    assert payload["schema_version"] == 3
+    assert payload["schema_version"] == 4
     assert payload["tables"]["series"][0]["title"].startswith("=")
     assert payload["tables"]["research_log"][0]["payload"]
     zf = zipfile.ZipFile(io.BytesIO(svc.export_csv_zip()))
