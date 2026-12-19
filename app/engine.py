@@ -198,6 +198,23 @@ class ResearchSystem:
     def recover(self):
         return self.store.recover_all()
 
+    def reload_from_disk(self) -> None:
+        """Close and reopen storage/services on the same DB path.
+        Used after restore so this ResearchSystem instance reads and
+        writes the restored database, not a stale connection."""
+        if self.data_dir is None:
+            raise RuntimeError("reload_from_disk needs a data_dir system")
+        try:
+            self.adapter.close()
+        except Exception:
+            pass
+        self.adapter = SQLiteResearchStorageAdapter(
+            self.data_dir / "app.sqlite3")
+        self.store = ResearchStore(self.adapter, ops=self.ops)
+        self.approvals = ApprovalService(self)
+        self.links = ProductIdsLinkRepository(self)
+        self.recover()
+
     # -- entity creation (creation itself is a log; snapshot is projection) --
     def _create_entity(self, entity_type, title, extra_snapshot, idea=""):
         entity_id = new_id(entity_type.value[:3])

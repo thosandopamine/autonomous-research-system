@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 from pathlib import Path
 
 from .models import new_id, now_iso
@@ -39,6 +40,34 @@ class BackupService:
             self.db_path.parent / "backups"
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self.keep = keep
+        self._scheduler_stop = threading.Event()
+        self._scheduler_thread = None
+        self.last_scheduler_error = ""
+
+    def start_scheduler(self, interval_seconds: float = 86400) -> None:
+        """Automatic periodic backup (daemon thread, idempotent)."""
+        if self._scheduler_thread and self._scheduler_thread.is_alive():
+            return
+        self._scheduler_stop.clear()
+        def _run():
+            while not self._scheduler_stop.wait(interval_seconds):
+                try:
+                    self.backup()
+                except Exception as exc:  # surfaced, never silent-crash app
+                    self.last_scheduler_error = str(exc)
+        self._scheduler_thread = threading.Thread(
+            target=_run, name="ars-backup-scheduler", daemon=True)
+        self._scheduler_thread.start()
+
+    def stop_scheduler(self) -> None:
+        self._scheduler_stop.set()
+        if self._scheduler_thread:
+            self._scheduler_thread.join(timeout=5)
+            self._scheduler_thread = None
+
+    @property
+    def scheduler_running(self) -> bool:
+        return bool(self._scheduler_thread and self._scheduler_thread.is_alive())
 
     def backup(self) -> dict:
         snapshot_id = new_id("snap")
@@ -149,7 +178,7 @@ class BackupService:
             raise BackupError("backup counts do not match manifest")
         return {**manifest, "counts": counts, "path": str(backup_path)}
 
-    def restore(self, backup_path: str | Path) -> dict:
+    def restore(self, backup_path: str | Path, on_restored=None) -> dict:
         """Verify on a copy, rebuild projections, then swap with rollback."""
         backup_path = Path(backup_path)
         manifest = self.verify(backup_path)
@@ -186,5 +215,10 @@ class BackupService:
             if rollback.exists():
                 os.replace(rollback, self.db_path)
             raise
-        return {**manifest, "restored_to": str(self.db_path),
-                "rollback_path": str(rollback)}
+        result = {**manifest, "restored_to": str(self.db_path),
+                  "rollback_path": str(rollback)}
+        if on_restored is not None:
+            # Caller closes/reopens live connections so the running app
+            # reads/writes the restored DB, never a stale handle.
+            on_restored()
+        return result

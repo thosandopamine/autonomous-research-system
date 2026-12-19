@@ -101,3 +101,32 @@ Phase 0 Architecture Freeze → 1 SQLite Core → 2 Data Integrity &
 Recovery → 3 Migration → 4 Export Service → 5 Automation Policy Engine
 → 6 UI → 7 End-to-end Gate (Káo duyệt trước vận hành thật).
 Phase 3 nguồn thật/Phase 4 Claude thật nối sau qua ResearchTask/Result.
+
+## Bổ sung review Nong + yêu cầu Káo (2026-12-19)
+
+- **Authorization service:** cấp quyền automation phải qua đăng nhập chủ
+  app (scrypt password, session token băm, CSRF double-submit); không
+  hardcode `approved_by`. Grant ghi riêng scope `auto_approve`/`auto_run`,
+  phạm vi entity, hiệu lực từ/đến, người cấp/thời điểm trong
+  `automation_authorizations`. Mỗi lần evaluate tái tính policy hash,
+  đối chiếu authorization record + cửa sổ hiệu lực; policy đổi → version/
+  hash mới, authorization cũ bị thu hồi, fail closed.
+- **Evidence provenance:** DECISION automation ghi đúng evidence log IDs
+  đã qua Mu verification từ RESEARCH_LOG (raw result + mu_validation
+  accepted + normalize/evaluate), không dùng `last_applied_log_id`.
+- **Atomicity:** log + DECISION mirror + projection cùng một transaction
+  SQLite; crash giữa chừng rollback toàn bộ. Quarantine write failure
+  fail closed, không nuốt lỗi.
+- **Restore:** đóng/khởi tạo lại connection/service trên cùng
+  ResearchSystem sau restore; backup scheduler tự động + backup trước
+  migration; rollback giữ DB cũ.
+- **Connection Center:** chọn kiểu kết nối Claude — trình duyệt Muse
+  (đăng nhập một lần rồi tự chạy), API (key chỉ qua tham chiếu kho an
+  toàn `env:`/`vault:`, không lưu plaintext trong DB/log), mock/thủ công.
+  Research vẫn mock tới Phase 3/4, ưu tiên đường không chi phí.
+- **Source Registry:** ưu tiên TikTok/Facebook cho affiliate + content,
+  cùng Google Trends/YouTube/GDELT/World Bank/OpenAlex; khai báo access
+  method/API/terms/retention; chưa scrape, chưa nối thật.
+- **Share chỉ bê app đi:** bundle bàn giao đóng gói trong app (database
+  snapshot + export + manifest + hướng dẫn), không file đính kèm rời,
+  không chứa secret.

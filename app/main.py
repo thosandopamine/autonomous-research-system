@@ -10,10 +10,12 @@ import html
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from .auth import AuthError, OwnerAuth
 from .automation import PolicyEngine
+from .connections import ConnectionCenter, ConnectionError_
 from .backup import BackupError, BackupService
 from .engine import ResearchSystem, WorkflowBlocked
 from .export_service import ExportService
@@ -27,6 +29,9 @@ DB_PATH = DATA_DIR / "app.sqlite3"
 policies = PolicyEngine(DB_PATH)
 exports = ExportService(DB_PATH)
 backups = BackupService(DB_PATH, DATA_DIR / "backups")
+owner_auth = OwnerAuth(DB_PATH)
+connections = ConnectionCenter(DB_PATH)
+connections.seed_sources()
 app = FastAPI(title="Autonomous Research System (SQLite)")
 
 CSS = """
@@ -55,12 +60,30 @@ a.btn{display:inline-block;background:#8cc8ff;color:#fff;border-radius:16px;padd
 """
 NAV = [("/", "Tổng quan"), ("/series", "Series"), ("/episodes", "Episodes"),
        ("/products", "Products"), ("/approvals", "Approval Center"),
-       ("/automation", "Automation"), ("/export", "Export Center"),
+       ("/automation", "Automation"), ("/connections", "Connection Center"),
+       ("/sources", "Source Registry"), ("/export", "Export Center"),
        ("/monitor", "System Monitor / Backup")]
 
 
 def esc(v) -> str:
     return html.escape(str(v if v is not None else ""))
+
+
+def csrf_field(request):
+    token = request.cookies.get("ars_csrf", "")
+    return f"<input type='hidden' name='csrf_token' value='{esc(token)}'>"
+
+
+def require_owner(request, csrf_token=""):
+    """Authenticated owner username or an HTML login response."""
+    try:
+        return owner_auth.authenticate(
+            request.cookies.get("ars_session"), csrf_token,
+            require_csrf=True), None
+    except AuthError as exc:
+        body = (f"<div class='card'>{esc(exc)}. "
+                "<a href='/login'>Đăng nhập chủ app</a></div>")
+        return None, page("Cần đăng nhập", body, "/automation")
 
 
 def page(title, body, active="/"):
@@ -106,6 +129,55 @@ def entity_table(entity_type):
             "<button class='soft'>Chạy workflow</button></form></td></tr>")
     out.append("</table>")
     return "".join(out)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page():
+    if not owner_auth.is_setup():
+        body = """<div class='card'><h3>Thiết lập chủ app (một lần)</h3>
+        <form method='post' action='/setup-owner'>
+        <input name='username' placeholder='Tên đăng nhập' required>
+        <input name='password' type='password' placeholder='Mật khẩu (≥8 ký tự)' required>
+        <button>Tạo tài khoản chủ app</button></form></div>"""
+    else:
+        body = """<div class='card'><h3>Đăng nhập chủ app</h3>
+        <form method='post' action='/login'>
+        <input name='username' placeholder='Tên đăng nhập' required>
+        <input name='password' type='password' placeholder='Mật khẩu' required>
+        <button>Đăng nhập</button></form></div>"""
+    return page("Đăng nhập", body, "/login")
+
+
+@app.post("/setup-owner")
+def setup_owner(username: str = Form(...), password: str = Form(...)):
+    try:
+        owner_auth.setup_owner(username, password)
+    except AuthError as exc:
+        return page("Không thiết lập được", f"<div class='card'>{esc(exc)}</div>",
+                    "/login")
+    return RedirectResponse("/login", status_code=303)
+
+
+@app.post("/login")
+def login(username: str = Form(...), password: str = Form(...)):
+    try:
+        session = owner_auth.login(username, password)
+    except AuthError as exc:
+        return page("Đăng nhập thất bại", f"<div class='card'>{esc(exc)}</div>",
+                    "/login")
+    resp = RedirectResponse("/automation", status_code=303)
+    resp.set_cookie("ars_session", session["session_token"],
+                    httponly=True, samesite="lax")
+    resp.set_cookie("ars_csrf", session["csrf_token"], samesite="lax")
+    return resp
+
+
+@app.post("/logout")
+def logout(request: Request):
+    owner_auth.logout(request.cookies.get("ars_session"))
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie("ars_session"); resp.delete_cookie("ars_csrf")
+    return resp
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -166,7 +238,7 @@ def results():
 
 
 @app.get("/approvals", response_class=HTMLResponse)
-def approvals():
+def approvals(request: Request):
     body = ("<p class='muted'>Káo duyệt kết quả; automation chỉ duyệt theo "
             "bộ lọc Káo đã ủy quyền. Mỗi quyết định là một DECISION log.</p>")
     for t, label in [(EntityType.SERIES, "Series"),
@@ -180,12 +252,12 @@ def approvals():
             body += f"""<div class='card'><b>{esc(r.get('title'))}</b>
             {badge(t, r)} <span class='muted'>{esc(r.get('workflow_status'))}
             · score {esc(r.get('score', ''))}</span>
-            <form method='post' action='/decide/{t.value}/{esc(r['id'])}'>
+            <form method='post' action='/decide/{t.value}/{esc(r['id'])}'>{csrf_field(request)}
             <select name='decision'><option value='approved'>Duyệt</option>
             <option value='revision_requested'>Yêu cầu sửa</option>
             <option value='rejected'>Từ chối</option></select>
             <input name='note' placeholder='Ghi chú'><button>Gửi quyết định</button></form>
-            <form method='post' action='/automation/evaluate/{t.value}/{esc(r['id'])}'>
+            <form method='post' action='/automation/evaluate/{t.value}/{esc(r['id'])}'>{csrf_field(request)}
             <button class='soft'>Chạy bộ lọc tự động</button></form></div>"""
     return page("Approval Center", body, "/approvals")
 
@@ -207,11 +279,11 @@ def decisions(entity_type: str, entity_id: str):
 
 
 @app.get("/automation", response_class=HTMLResponse)
-def automation_page():
+def automation_page(request: Request):
     body = ("<p class='muted'>Bộ lọc do Káo đặt: qua lọc thì tự duyệt/tự chạy "
             "theo ủy quyền, không qua thì chờ duyệt tay. Mặc định shadow mode.</p>")
-    body += """<div class='card'><h3>Tạo bộ lọc</h3>
-    <form method='post' action='/automation/policy'>
+    body += f"""<div class='card'><h3>Tạo bộ lọc</h3>
+    <form method='post' action='/automation/policy'>{csrf_field(request)}
     <select name='entity_type'><option>series</option><option>episode</option>
     <option>product</option></select>
     <input name='min_score' type='number' placeholder='Điểm tối thiểu'>
@@ -224,11 +296,15 @@ def automation_page():
         {esc(p['entity_type'])} · mode {esc(p['mode'])} ·
         enabled {esc(p['enabled'])} · điều kiện {esc(p['conditions'])}
         <form method='post' action='/automation/policy/{esc(p['policy_id'])}/authorize'>
-        <button class='soft'>Cấp quyền live</button></form>
+        {csrf_field(request)}
+        <label><input type='checkbox' name='scope_auto_approve' value='1'> auto_approve</label>
+        <label><input type='checkbox' name='scope_auto_run' value='1'> auto_run</label>
+        <input name='effective_until' placeholder='Hết hạn ISO (tuỳ chọn)'>
+        <button class='soft'>Cấp quyền live (cần đăng nhập)</button></form>
         <form method='post' action='/automation/policy/{esc(p['policy_id'])}/disable'>
-        <button class='soft'>Tắt policy</button></form></div>"""
-    body += """<div class='card'><h3>Kill switch</h3>
-    <form method='post' action='/automation/kill-switch'>
+        {csrf_field(request)}<button class='soft'>Tắt policy</button></form></div>"""
+    body += f"""<div class='card'><h3>Kill switch</h3>
+    <form method='post' action='/automation/kill-switch'>{csrf_field(request)}
     <select name='scope'><option>global</option><option>series</option>
     <option>episode</option><option>product</option></select>
     <select name='on'><option value='1'>Bật (dừng automation)</option>
@@ -248,7 +324,8 @@ def export_page():
     <a class='btn' href='/export/excel'>Excel (.xlsx)</a>
     <a class='btn' href='/export/csv'>CSV (.zip)</a>
     <a class='btn' href='/export/json'>JSON</a>
-    <a class='btn' href='/export/report'>Báo cáo (.md)</a></div>"""
+    <a class='btn' href='/export/report'>Báo cáo (.md)</a>
+    <a class='btn' href='/export/bundle'>Bundle bàn giao (share = bê app đi)</a></div>"""
     return page("Export Center", body, "/export")
 
 
@@ -273,22 +350,88 @@ def export_json():
     return _download(exports.export_json(), "ars-export.json", "application/json")
 
 
+@app.get("/export/bundle")
+def export_bundle():
+    return _download(exports.export_bundle(), "ars-handoff-bundle.zip",
+                     "application/zip")
+
+
 @app.get("/export/report")
 def export_report():
     return _download(exports.export_report(), "ars-report.md", "text/markdown")
 
 
+@app.get("/connections", response_class=HTMLResponse)
+def connections_page(request: Request):
+    status = connections.status()
+    body = f"""<p class='muted'>Chọn kiểu kết nối Claude: trình duyệt Muse
+    (đăng nhập một lần rồi tự chạy), API (key chỉ qua tham chiếu kho an toàn),
+    hoặc mock/thủ công. Research hiện vẫn MOCK.</p>
+    <div class='card'><b>Trạng thái:</b> mode {esc(status['mode'])} ·
+    {esc(status['status'])} · tài khoản {esc(status['account_label'])}
+    · secret_ref {esc(status['secret_ref'])}</div>
+    <div class='card'><h3>Cấu hình kết nối</h3>
+    <form method='post' action='/connections'>{csrf_field(request)}
+    <select name='mode'><option value='mock'>Mock</option>
+    <option value='manual'>Thủ công</option>
+    <option value='browser'>Trình duyệt Muse</option>
+    <option value='api'>API</option></select>
+    <input name='account_label' placeholder='Nhãn tài khoản Claude'>
+    <input name='secret_ref' placeholder='env:ANTHROPIC_API_KEY hoặc vault:claude'>
+    <label><input type='checkbox' name='browser_logged_in' value='1'>
+    Đã đăng nhập Claude trong trình duyệt Muse</label>
+    <button>Lưu kết nối (cần đăng nhập chủ app)</button></form>
+    <p class='muted'>Không bao giờ dán API key vào đây; chỉ nhập tham chiếu
+    tới kho an toàn.</p></div>"""
+    return page("Connection Center", body, "/connections")
+
+
+@app.post("/connections")
+def configure_connection(request: Request, mode: str = Form(...),
+                         account_label: str = Form(""),
+                         secret_ref: str = Form(""),
+                         browser_logged_in: str = Form(""),
+                         csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    try:
+        connections.configure(mode, account_label, secret_ref,
+                              browser_logged_in=browser_logged_in == "1")
+    except ConnectionError_ as exc:
+        return page("Cấu hình không hợp lệ",
+                    f"<div class='card'>{esc(exc)}</div>", "/connections")
+    return RedirectResponse("/connections", status_code=303)
+
+
+@app.get("/sources", response_class=HTMLResponse)
+def sources_page():
+    body = ("<p class='muted'>Nguồn thật cho Claude (Phase 3): ưu tiên "
+            "TikTok/Facebook cho affiliate + content. Chưa scrape, chưa nối "
+            "thật; connector chỉ xây khi quyền truy cập rõ ràng.</p>")
+    rows = "".join(
+        f"<tr><td><b>{esc(s['name'])}</b><br><span class='muted'>"
+        f"{esc(s['purpose'])}</span></td><td>{esc(s['access_method'])}</td>"
+        f"<td>{esc(s['api_status'])}</td><td>{esc(s['terms'])}</td>"
+        f"<td>{esc(s['retention'])}</td><td>{esc(s['status'])}</td></tr>"
+        for s in connections.list_sources())
+    body += ("<table><tr><th>Nguồn</th><th>Truy cập</th><th>API</th>"
+             "<th>Điều khoản</th><th>Lưu trữ</th><th>Trạng thái</th></tr>"
+             + rows + "</table>")
+    return page("Source Registry", body, "/sources")
+
+
 @app.get("/monitor", response_class=HTMLResponse)
-def monitor():
+def monitor(request: Request):
     health = system.adapter.health_check() \
         if hasattr(system.adapter, "health_check") else {}
     body = f"<div class='card'><b>Storage</b><p class='muted'>{esc(health)}</p></div>"
-    body += """<div class='card'><h3>Backup</h3>
-    <form method='post' action='/backup'><button>Tạo backup</button></form>"""
+    body += f"""<div class='card'><h3>Backup</h3>
+    <form method='post' action='/backup'>{csrf_field(request)}<button>Tạo backup</button></form>"""
     for b in backups.list_backups():
         body += (f"<p>{esc(b.get('created_at'))} · {esc(b.get('snapshot_id'))}"
                  f" · integrity {esc(b.get('integrity'))}</p>"
-                 f"<form method='post' action='/restore'>"
+                 f"<form method='post' action='/restore'>{csrf_field(request)}"
                  f"<input type='hidden' name='path' value='{esc(b['path'])}'>"
                  "<button class='soft'>Khôi phục bản này</button></form>")
     body += "</div><h2>Workflow runs</h2>"
@@ -318,8 +461,12 @@ def run(entity_type: str, entity_id: str):
 
 
 @app.post("/decide/{entity_type}/{entity_id}")
-def decide(entity_type: str, entity_id: str, decision: str = Form(...),
-           note: str = Form("")):
+def decide(request: Request, entity_type: str, entity_id: str,
+           decision: str = Form(...), note: str = Form(""),
+           csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     try:
         system.decide("user", EntityType(entity_type), entity_id, decision, note)
     except (PermissionDenied, KeyError, ValueError) as exc:
@@ -336,9 +483,14 @@ def decide(entity_type: str, entity_id: str, decision: str = Form(...),
 
 
 @app.post("/automation/policy")
-def create_policy(entity_type: str = Form(...), min_score: str = Form(""),
+def create_policy(request: Request, entity_type: str = Form(...),
+                  min_score: str = Form(""),
                   min_evidence_count: str = Form(""),
-                  auto_approve: str = Form(""), auto_run: str = Form("")):
+                  auto_approve: str = Form(""), auto_run: str = Form(""),
+                  csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     conditions = {}
     if min_score:
         conditions["min_score"] = float(min_score)
@@ -351,39 +503,73 @@ def create_policy(entity_type: str = Form(...), min_score: str = Form(""),
 
 
 @app.post("/automation/policy/{policy_id}/authorize")
-def authorize_policy(policy_id: str):
-    policies.authorize(policy_id, approved_by="user", mode="live")
+def authorize_policy(request: Request, policy_id: str,
+                     scope_auto_approve: str = Form(""),
+                     scope_auto_run: str = Form(""),
+                     effective_until: str = Form(""),
+                     csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    scopes = [name for name, flag in
+              (("auto_approve", scope_auto_approve),
+               ("auto_run", scope_auto_run)) if flag == "1"]
+    try:
+        policies.authorize(policy_id, approved_by=username, scopes=scopes,
+                           mode="live", effective_until=effective_until)
+    except (KeyError, ValueError) as exc:
+        return page("Cấp quyền thất bại", f"<div class='card'>{esc(exc)}</div>",
+                    "/automation")
     return RedirectResponse("/automation", status_code=303)
 
 
 @app.post("/automation/policy/{policy_id}/disable")
-def disable_policy(policy_id: str):
+def disable_policy(request: Request, policy_id: str,
+                   csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     policies.disable_policy(policy_id)
     return RedirectResponse("/automation", status_code=303)
 
 
 @app.post("/automation/kill-switch")
-def kill_switch(scope: str = Form(...), on: str = Form(...)):
+def kill_switch(request: Request, scope: str = Form(...),
+                on: str = Form(...), csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     policies.set_kill_switch(scope, on == "1")
     return RedirectResponse("/automation", status_code=303)
 
 
 @app.post("/automation/evaluate/{entity_type}/{entity_id}")
-def evaluate(entity_type: str, entity_id: str):
+def evaluate(request: Request, entity_type: str, entity_id: str,
+             csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     policies.evaluate_and_act(system, EntityType(entity_type), entity_id)
     return RedirectResponse("/automation", status_code=303)
 
 
 @app.post("/backup")
-def make_backup():
+def make_backup(request: Request, csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     backups.backup()
     return RedirectResponse("/monitor", status_code=303)
 
 
 @app.post("/restore")
-def restore(path: str = Form(...)):
+def restore(request: Request, path: str = Form(...),
+            csrf_token: str = Form("")):
+    username, err = require_owner(request, csrf_token)
+    if err:
+        return err
     try:
-        backups.restore(path)
+        backups.restore(path, on_restored=system.reload_from_disk)
     except BackupError as exc:
         return page("Khôi phục thất bại", f"<div class='card'>{esc(exc)}</div>",
                     "/monitor")

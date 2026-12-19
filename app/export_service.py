@@ -17,7 +17,9 @@ from .models import now_iso, strict_json_loads
 from .sqlite_storage import SCHEMA_VERSION
 
 TABLES = ("series", "episodes", "products", "episode_products",
-          "research_log", "decision_log", "quarantine")
+          "research_log", "decision_log", "quarantine",
+          "automation_policies", "automation_authorizations",
+          "policy_evaluations", "source_registry", "connection_settings")
 _CURRENT_TABLES = ("series", "episodes", "products", "episode_products")
 
 
@@ -135,3 +137,53 @@ class ExportService:
             for r in t["quarantine"]:
                 lines.append(f"- {r['log_id']}: {r['reason']} ({r['status']})")
         return "\n".join(lines).encode("utf-8")
+
+
+    def export_bundle(self) -> bytes:
+        """Share = take the app: one in-app handoff bundle with data
+        exports, a consistent DB snapshot, source registry and docs.
+        No separate attached files, no secrets (connection_settings
+        holds only a secret reference, never a key)."""
+        import hashlib
+        import tempfile
+        from .connections import ConnectionCenter
+        ConnectionCenter(self.db_path).seed_sources()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("exports/ars-export.json", self.export_json())
+            zf.writestr("exports/ars-export.xlsx", self.export_excel())
+            zf.writestr("exports/ars-report.md", self.export_report())
+            zf.writestr("exports/ars-export-csv.zip", self.export_csv_zip())
+            # Consistent DB snapshot via Online Backup API.
+            with tempfile.TemporaryDirectory() as tmp:
+                snap_path = Path(tmp) / "app.sqlite3"
+                src = sqlite3.connect(self.db_path)
+                try:
+                    dst = sqlite3.connect(snap_path)
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+                data = snap_path.read_bytes()
+            zf.writestr("data/app.sqlite3", data)
+            manifest = {
+                "bundle": "autonomous-research-system handoff",
+                "schema_version": SCHEMA_VERSION,
+                "exported_at": now_iso(),
+                "db_sha256": hashlib.sha256(data).hexdigest(),
+                "contents": ["data/app.sqlite3", "exports/*"],
+                "secrets": "none; API keys stay in secure storage references",
+                "restore": "place data/app.sqlite3 in the app data dir "
+                           "and start the app; sharing = taking the app",
+            }
+            zf.writestr("manifest.json", json.dumps(
+                manifest, ensure_ascii=False, indent=2))
+            zf.writestr("README-HANDOFF.md",
+                        "# Bàn giao Autonomous Research System\n\n"
+                        "Share chỉ cần bê app đi. Bundle này do app tự đóng "
+                        "gói: database SQLite, export CSV/Excel/JSON/báo cáo, "
+                        "source registry và cấu hình kết nối (chỉ tham chiếu "
+                        "secret, không chứa key).\n")
+        return buf.getvalue()

@@ -21,6 +21,7 @@ DECISION records are quarantined (reported, never applied).
 from __future__ import annotations
 
 from contextlib import contextmanager
+import threading
 
 from .models import (
     APPROVAL_FIELDS,
@@ -79,16 +80,19 @@ class ResearchStore:
         self.ops = ops
         self.readback_retries = readback_retries
         self.quarantined_logs: list[dict] = []
+        self._write_mutex = threading.RLock()
 
     @contextmanager
     def _writer_lease(self):
-        """All seq allocation and writes happen under a valid writer lease."""
-        if self.ops is None:
-            yield
-        else:
-            with self.ops.writer_lock():
-                self.ops.assert_writer_lease()
+        """All seq allocation and writes happen under a valid writer lease
+        plus an in-process mutex (concurrent threads share one store)."""
+        with self._write_mutex:
+            if self.ops is None:
                 yield
+            else:
+                with self.ops.writer_lock():
+                    self.ops.assert_writer_lease()
+                    yield
 
     # -- verified logs ---------------------------------------------------------
     def _validate_log_row(self, row: dict) -> str | None:
@@ -290,10 +294,13 @@ class ResearchStore:
         self.quarantined_logs = quarantined
         record = getattr(self.adapter, "record_quarantine", None)
         if record is not None and quarantined:
+            # Fail closed: quarantine audit persistence is mandatory;
+            # a write failure must never silently drop the audit trail.
             try:
                 record(quarantined)
-            except Exception:
-                pass  # audit persistence must not mask verification result
+            except Exception as exc:
+                raise VerificationError(
+                    f"quarantine audit write failed: {exc}") from exc
         for index, row in enumerate(all_rows):
             problem = problems.get(index)
             if problem is not None and \
@@ -492,7 +499,8 @@ class ResearchStore:
         return [captured[l.dedupe_key] for l in logs]
 
     # -- snapshot projection ---------------------------------------------------
-    def project_snapshot(self, entity_type: EntityType, entity_id: str) -> dict | None:
+    def project_snapshot(self, entity_type: EntityType, entity_id: str,
+                         rows: list[dict] | None = None) -> dict | None:
         """Deterministically rebuild a snapshot from VERIFIED logs only.
 
         Exact schema field set per tab (P0.2): product_ids only exists on
@@ -501,7 +509,8 @@ class ResearchStore:
         payloads (or a corrupt snapshot) are ignored, and invalid DECISION
         records are quarantined, never applied.
         """
-        rows = self.list_verified_logs(entity_type, entity_id)
+        if rows is None:
+            rows = self.list_verified_logs(entity_type, entity_id)
         if not rows:
             return None
         tab = TAB_BY_ENTITY[entity_type]
@@ -591,10 +600,63 @@ class ResearchStore:
         return normalized_readback
 
     def commit_log_and_snapshot(self, log: ResearchLog) -> dict:
-        """Full protocol under one lease: append -> verify -> snapshot."""
+        """Append + projection. On SQLite both happen in ONE transaction
+        (crash atomicity); other adapters keep append->verify->snapshot."""
         with self._writer_lease():
-            self._append_logs_verified_locked([log])
-            return self._apply_snapshot_locked(log.entity_type, log.entity_id)
+            atomic = getattr(self.adapter, "append_logs_and_snapshot", None)
+            if atomic is None:
+                self._append_logs_verified_locked([log])
+                return self._apply_snapshot_locked(log.entity_type, log.entity_id)
+            existing = self.adapter.find_log_by_dedupe(log.dedupe_key)
+            if existing is not None:
+                self._find_verified(log)
+                return self._apply_snapshot_locked(log.entity_type, log.entity_id)
+            self._assert_unique_identity([log])
+            if isinstance(log.seq, bool) or not isinstance(log.seq, int) or log.seq < 0:
+                raise VerificationError(f"invalid preset seq {log.seq!r}")
+            verified = self.list_verified_logs(log.entity_type, log.entity_id)
+            if not log.seq:
+                log.seq = max((int(r["seq"]) for r in verified), default=0) + 1
+            elif log.seq in {int(r["seq"]) for r in verified}:
+                raise VerificationError(
+                    f"seq {log.seq} already exists for "
+                    f"{log.entity_type.value}/{log.entity_id}")
+            row = log.to_row()
+            problem = self._validate_log_row(row)
+            if problem is not None:
+                raise VerificationError(f"refusing to commit invalid log: {problem}")
+            projected = self.project_snapshot(
+                log.entity_type, log.entity_id, rows=[*verified, row])
+            tab = TAB_BY_ENTITY[log.entity_type]
+            if self.ops:
+                self.ops.assert_writer_lease()
+            atomic([row], tab, projected)
+            readback = self.get_snapshot(log.entity_type, log.entity_id)
+            if readback != projected:
+                raise VerificationError(
+                    f"snapshot readback mismatch for {log.entity_id}")
+            return readback
+
+    def verified_evidence_log_ids(self, entity_type: EntityType,
+                                  entity_id: str) -> list[str]:
+        """Evidence log IDs that passed Mu verification, from RESEARCH_LOG.
+        RAW research results + Mu validation/normalize/evaluate records;
+        never DECISION logs, never just last_applied_log_id."""
+        evidence_types = {"claude_research_result", "mu_validation",
+                          "mu_normalize", "mu_evaluate"}
+        ids = []
+        for row in self.list_verified_logs(entity_type, entity_id):
+            if row.get("data_layer") == DataLayer.DECISION.value:
+                continue
+            if row.get("record_type") not in evidence_types:
+                continue
+            payload = strict_json_loads(row["payload_json"])
+            validation = payload.get("validation") or {}
+            if row["record_type"] == "mu_validation" and \
+                    validation.get("accepted") is not True:
+                continue
+            ids.append(row["log_id"])
+        return ids
 
     def recover_entity(self, entity_type: EntityType, entity_id: str) -> dict:
         """Recovery after a crash: rebuild snapshot from verified logs.

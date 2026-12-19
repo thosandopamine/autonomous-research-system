@@ -79,7 +79,7 @@ def test_exports_csv_excel_json_report(system):
     system.start_from_keyword("=SUM(A1:A2) Tết")
     svc = ExportService(system.adapter.db_path)
     payload = json.loads(svc.export_json())
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["tables"]["series"][0]["title"].startswith("=")
     assert payload["tables"]["research_log"][0]["payload"]
     zf = zipfile.ZipFile(io.BytesIO(svc.export_csv_zip()))
@@ -119,7 +119,7 @@ def test_automation_unknown_never_pass_and_kill_switch(system):
     engine = PolicyEngine(system.adapter.db_path)
     policy = engine.create_policy(
         "series", {"min_editorial_score": 50}, auto_approve=True)
-    engine.authorize(policy["policy_id"], mode="live")
+    engine.authorize(policy["policy_id"], approved_by="kao", scopes=["auto_approve"], mode="live")
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
     assert result["evaluations"][0]["outcome"] == "UNKNOWN"
     assert result["snapshot"]["approval_status"] == "pending"
@@ -142,4 +142,12 @@ def test_ui_tabs_and_export_routes(tmp_path, monkeypatch):
                        follow_redirects=False).status_code == 303
     assert client.get("/export/json").status_code == 200
     assert client.get("/export/excel").status_code == 200
-    assert client.post("/backup", follow_redirects=False).status_code == 303
+    # Backup is owner-only now: anonymous refused, owner+CSRF succeeds.
+    assert "Đăng nhập" in client.post("/backup").text
+    client.post("/setup-owner", data={"username": "kao",
+                                      "password": "mat-khau-dai"})
+    client.post("/login", data={"username": "kao",
+                                "password": "mat-khau-dai"})
+    assert client.post(
+        "/backup", data={"csrf_token": client.cookies.get("ars_csrf")},
+        follow_redirects=False).status_code == 303

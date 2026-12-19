@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import EntityType, canonical_hash, new_id, now_iso
@@ -93,27 +94,149 @@ class PolicyEngine:
             data[key] = bool(data[key])
         return data
 
-    def authorize(self, policy_id: str, approved_by: str = "user",
-                  mode: str = "live") -> dict:
-        """Káo grants live authorization; shadow is the safe default."""
-        if mode not in ("shadow", "live"):
-            raise ValueError("mode must be shadow or live")
-        authorization_id = new_id("auth")
+    @staticmethod
+    def _policy_body(policy: dict) -> dict:
+        return {"policy_id": policy["policy_id"],
+                "entity_type": policy["entity_type"],
+                "conditions": policy["conditions"],
+                "auto_approve": bool(policy["auto_approve"]),
+                "auto_run": bool(policy["auto_run"])}
+
+    def recomputed_hash(self, policy: dict) -> str:
+        return canonical_hash(self._policy_body(policy))
+
+    def update_policy(self, policy_id: str, conditions: dict | None = None,
+                      auto_approve: bool | None = None,
+                      auto_run: bool | None = None) -> dict:
+        """Any policy change bumps version, recomputes hash, and voids the
+        previous authorization (back to disabled+shadow, fail closed)."""
+        policy = self.get_policy(policy_id)
+        if policy is None:
+            raise KeyError(f"policy {policy_id} not found")
+        if conditions is not None:
+            unknown = set(conditions) - set(RULE_FIELDS)
+            if unknown:
+                raise ValueError(f"unknown filter rules: {sorted(unknown)}")
+            policy["conditions"] = conditions
+        if auto_approve is not None:
+            policy["auto_approve"] = auto_approve
+        if auto_run is not None:
+            policy["auto_run"] = auto_run
+        new_hash = self.recomputed_hash(policy)
         conn = self._conn()
         try:
-            cur = conn.execute(
-                """UPDATE automation_policies SET enabled=1, mode=?,
-                   authorization_id=?, approved_by=?, approved_at=?,
-                   authorized_scope=entity_type, updated_at=?
-                   WHERE policy_id=?""",
-                (mode, authorization_id, approved_by, now_iso(), now_iso(),
-                 policy_id))
+            conn.execute(
+                """UPDATE automation_policies SET version=version+1,
+                   policy_hash=?, conditions_json=?, auto_approve=?,
+                   auto_run=?, enabled=0, mode='shadow',
+                   authorization_id='', approved_by='', approved_at='',
+                   authorized_scope='', effective_from='',
+                   effective_until='', updated_at=? WHERE policy_id=?""",
+                (new_hash, json.dumps(policy["conditions"], ensure_ascii=False),
+                 int(policy["auto_approve"]), int(policy["auto_run"]),
+                 now_iso(), policy_id))
+            conn.execute(
+                "UPDATE automation_authorizations SET revoked_at=? "
+                "WHERE policy_id=? AND revoked_at=''",
+                (now_iso(), policy_id))
             conn.commit()
-            if cur.rowcount == 0:
-                raise KeyError(f"policy {policy_id} not found")
         finally:
             conn.close()
         return self.get_policy(policy_id)
+
+    def authorize(self, policy_id: str, *, approved_by: str,
+                  scopes: list[str] | None = None, mode: str = "live",
+                  effective_from: str = "", effective_until: str = "") -> dict:
+        """Record Káo's grant. approved_by must be the authenticated owner
+        identity supplied by the auth layer — never a hardcoded default.
+        Scopes are granted separately: auto_approve and/or auto_run."""
+        if mode not in ("shadow", "live"):
+            raise ValueError("mode must be shadow or live")
+        if not (approved_by or "").strip():
+            raise ValueError("approved_by (authenticated owner) is required")
+        policy = self.get_policy(policy_id)
+        if policy is None:
+            raise KeyError(f"policy {policy_id} not found")
+        if self.recomputed_hash(policy) != policy["policy_hash"]:
+            raise ValueError("policy hash mismatch; refusing to authorize "
+                             "a tampered policy")
+        if scopes is None:
+            scopes = [name for name in ("auto_approve", "auto_run")
+                      if policy[name]]
+        scopes = sorted(set(scopes))
+        if not scopes or not set(scopes) <= {"auto_approve", "auto_run"}:
+            raise ValueError("scopes must grant auto_approve and/or auto_run")
+        for name in scopes:
+            if not policy[name]:
+                raise ValueError(
+                    f"policy does not enable {name}; cannot grant that scope")
+        authorization_id = new_id("auth")
+        now = now_iso()
+        conn = self._conn()
+        try:
+            conn.execute(
+                """INSERT INTO automation_authorizations (authorization_id,
+                   policy_id, policy_version, policy_hash, entity_type,
+                   scopes_json, mode, approved_by, approved_at,
+                   effective_from, effective_until)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (authorization_id, policy_id, policy["version"],
+                 policy["policy_hash"], policy["entity_type"],
+                 json.dumps(scopes), mode, approved_by.strip(), now,
+                 effective_from or now, effective_until))
+            conn.execute(
+                """UPDATE automation_policies SET enabled=1, mode=?,
+                   authorization_id=?, approved_by=?, approved_at=?,
+                   authorized_scope=?, effective_from=?, effective_until=?,
+                   updated_at=? WHERE policy_id=?""",
+                (mode, authorization_id, approved_by.strip(), now,
+                 json.dumps(scopes), effective_from or now, effective_until,
+                 now, policy_id))
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_policy(policy_id)
+
+    def _valid_authorization(self, policy: dict) -> tuple[dict | None, str]:
+        """Re-verify hash + authorization record + effective window.
+        Any mismatch fails closed with a reason."""
+        if self.recomputed_hash(policy) != policy["policy_hash"]:
+            return None, "policy_hash_tampered"
+        if not policy.get("authorization_id"):
+            return None, "no_authorization"
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM automation_authorizations "
+                "WHERE authorization_id=?",
+                (policy["authorization_id"],)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None, "authorization_record_missing"
+        auth = dict(row)
+        auth["scopes"] = json.loads(auth.pop("scopes_json") or "[]")
+        if auth["revoked_at"]:
+            return None, "authorization_revoked"
+        if auth["policy_id"] != policy["policy_id"] or                 auth["policy_version"] != policy["version"] or                 auth["policy_hash"] != policy["policy_hash"] or                 auth["entity_type"] != policy["entity_type"]:
+            return None, "authorization_policy_mismatch"
+        now = datetime.now(timezone.utc)
+        for field, is_start in (("effective_from", True),
+                                ("effective_until", False)):
+            value = auth.get(field) or ""
+            if not value:
+                continue
+            try:
+                moment = datetime.fromisoformat(value)
+            except ValueError:
+                return None, f"authorization_{field}_invalid"
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            if is_start and now < moment:
+                return None, "authorization_not_yet_effective"
+            if not is_start and now > moment:
+                return None, "authorization_expired"
+        return auth, ""
 
     def disable_policy(self, policy_id: str) -> None:
         conn = self._conn()
@@ -176,23 +299,27 @@ class PolicyEngine:
 
     def evaluate_and_act(self, system, entity_type: EntityType,
                          entity_id: str) -> dict:
-        """Evaluate enabled policies for one entity; act only when live,
-        authorized, PASS, and the specific grant (approve/run) is set."""
+        """Evaluate enabled policies; act per separate scope grant.
+        Hash/authorization/effective-window re-verified every time;
+        any mismatch fails closed to manual review."""
         snapshot = system.store.get_snapshot(entity_type, entity_id)
         if not snapshot:
             raise KeyError(f"{entity_type.value} {entity_id} not found")
+        evidence_ids = system.store.verified_evidence_log_ids(
+            entity_type, entity_id)
         outcomes = []
         for policy in self.list_policies(entity_type.value):
             evaluation = self.evaluate(policy, snapshot)
             action, decision_log_id, reason = "none", "", ""
-            blocked = (
+            auth, auth_problem = self._valid_authorization(policy)
+            scopes = set(auth["scopes"]) if auth else set()
+            base_blocked = (
                 not policy["enabled"] or policy["mode"] != "live"
-                or not policy["authorization_id"]
-                or self.kill_switch_on(entity_type.value)
-                or snapshot.get("approval_status") != "pending"
+                or auth is None or self.kill_switch_on(entity_type.value)
                 or snapshot.get("data_quality") == "insufficient_data")
-            if evaluation["outcome"] == "PASS" and not blocked:
-                if policy["auto_approve"]:
+            if evaluation["outcome"] == "PASS" and not base_blocked:
+                if "auto_approve" in scopes and policy["auto_approve"] and \
+                        snapshot.get("approval_status") == "pending":
                     decided = system.approvals.decide_automation(
                         entity_type, entity_id, "approved",
                         policy_id=policy["policy_id"],
@@ -200,31 +327,54 @@ class PolicyEngine:
                         policy_hash=policy["policy_hash"],
                         authorization_id=policy["authorization_id"],
                         rule_results=evaluation["rule_results"],
-                        evidence_log_ids=[snapshot.get("last_applied_log_id", "")],
+                        evidence_log_ids=evidence_ids,
                         reason="automation filter PASS")
                     action = "auto_approved"
                     decision_log_id = decided.get("latest_decision_log_id", "")
                     snapshot = decided
-                if policy["auto_run"] and \
-                        snapshot.get("approval_status") == "approved" and \
-                        entity_type == EntityType.SERIES:
-                    system.continue_after_series_approval(entity_id)
-                    action = (action + "+auto_run").strip("+")
-            elif evaluation["outcome"] == "PASS" and blocked:
-                reason = "shadow/disabled/unauthorized/kill-switch: manual review"
+                if "auto_run" in scopes and policy["auto_run"] and \
+                        snapshot.get("approval_status") == "approved":
+                    ran = self._auto_run(system, entity_type, entity_id,
+                                         snapshot)
+                    if ran:
+                        action = (action + "+auto_run").strip("+")
+                        snapshot = system.store.get_snapshot(
+                            entity_type, entity_id)
+                if action == "none":
+                    reason = ("no granted scope applies "
+                              f"(scopes={sorted(scopes)}, "
+                              f"approval={snapshot.get('approval_status')})")
+            elif auth_problem:
+                reason = auth_problem
+            elif evaluation["outcome"] == "PASS":
+                reason = "shadow/disabled/kill-switch: manual review"
             self._record_evaluation(policy, entity_type, entity_id, snapshot,
-                                    evaluation, action, decision_log_id, reason)
+                                    evaluation, action, decision_log_id,
+                                    reason, evidence_ids)
             outcomes.append({"policy_id": policy["policy_id"],
                              "outcome": evaluation["outcome"],
                              "rule_results": evaluation["rule_results"],
                              "action": action, "reason": reason,
-                             "mode": policy["mode"]})
+                             "mode": policy["mode"],
+                             "evidence_log_ids": evidence_ids})
         return {"entity_type": entity_type.value, "entity_id": entity_id,
                 "evaluations": outcomes,
                 "snapshot": system.store.get_snapshot(entity_type, entity_id)}
 
+    @staticmethod
+    def _auto_run(system, entity_type, entity_id, snapshot) -> bool:
+        """Unified auto_run for Series/Episode/Product."""
+        if entity_type == EntityType.SERIES:
+            system.continue_after_series_approval(entity_id)
+            return True
+        if snapshot.get("workflow_status") in ("queued", "failed"):
+            system.run_workflow(entity_type, entity_id)
+            return True
+        return False
+
     def _record_evaluation(self, policy, entity_type, entity_id, snapshot,
-                           evaluation, action, decision_log_id, reason):
+                           evaluation, action, decision_log_id, reason,
+                           evidence_ids=None):
         conn = self._conn()
         try:
             conn.execute(
@@ -236,7 +386,7 @@ class PolicyEngine:
                 (new_id("eval"), policy["policy_id"], policy["version"],
                  policy["policy_hash"], entity_type.value, entity_id,
                  int(snapshot.get("version") or 0),
-                 json.dumps([snapshot.get("last_applied_log_id", "")]),
+                 json.dumps(evidence_ids or []),
                  json.dumps(evaluation["rule_results"], ensure_ascii=False),
                  evaluation["outcome"], policy["mode"], action,
                  decision_log_id, reason, now_iso()))

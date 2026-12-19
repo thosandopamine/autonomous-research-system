@@ -27,7 +27,7 @@ from .storage_contracts import (
 )
 
 APP_VERSION = "2.0.0-sqlite"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _TABLE_BY_TAB = {"SERIES": "series", "EPISODES": "episodes", "PRODUCTS": "products"}
 _ENTITY_BY_TAB = {"SERIES": "series", "EPISODES": "episode", "PRODUCTS": "product"}
@@ -186,6 +186,50 @@ _DDL = [
     """CREATE TABLE IF NOT EXISTS automation_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS automation_authorizations (
+        authorization_id TEXT PRIMARY KEY,
+        policy_id TEXT NOT NULL,
+        policy_version INTEGER NOT NULL,
+        policy_hash TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        scopes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(scopes_json)),
+        mode TEXT NOT NULL DEFAULT 'live' CHECK (mode IN ('shadow','live')),
+        approved_by TEXT NOT NULL,
+        approved_at TEXT NOT NULL,
+        effective_from TEXT NOT NULL DEFAULT '',
+        effective_until TEXT NOT NULL DEFAULT '',
+        revoked_at TEXT NOT NULL DEFAULT '')""",
+    """CREATE TABLE IF NOT EXISTS owner_credentials (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        username TEXT NOT NULL UNIQUE,
+        salt_hex TEXT NOT NULL,
+        password_hash_hex TEXT NOT NULL,
+        created_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS owner_sessions (
+        token_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        csrf_hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS connection_settings (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        mode TEXT NOT NULL DEFAULT 'mock'
+            CHECK (mode IN ('mock','manual','browser','api')),
+        status TEXT NOT NULL DEFAULT 'mock',
+        account_label TEXT NOT NULL DEFAULT '',
+        secret_ref TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '')""",
+    """CREATE TABLE IF NOT EXISTS source_registry (
+        source_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 99,
+        purpose TEXT NOT NULL DEFAULT '',
+        access_method TEXT NOT NULL DEFAULT '',
+        api_status TEXT NOT NULL DEFAULT '',
+        terms TEXT NOT NULL DEFAULT '',
+        retention TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'planned',
+        updated_at TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
         checksum TEXT NOT NULL,
@@ -237,6 +281,28 @@ class SQLiteResearchStorageAdapter:
 
     def _migrate(self):
         with self._lock:
+            # Pre-migration backup when an existing DB is below current
+            # schema version (independent file next to the DB).
+            try:
+                existing = self._conn.execute(
+                    "SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            except Exception:
+                existing = None
+            if existing is not None and existing < SCHEMA_VERSION:
+                import shutil as _shutil
+                stamp = now_iso().replace(":", "").replace("-", "")[:15]
+                backup = self.db_path.parent / "backups" / \
+                    f"pre-migration-v{existing}-to-v{SCHEMA_VERSION}-{stamp}.sqlite3"
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                src = sqlite3.connect(self.db_path)
+                try:
+                    dst = sqlite3.connect(backup)
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
             cur = self._conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
             try:
@@ -253,6 +319,8 @@ class SQLiteResearchStorageAdapter:
                     raise SchemaMismatchError(
                         "SQLite schema checksum mismatch; refusing to run "
                         "against a modified schema")
+                # v1 -> v2: new tables were created above (IF NOT EXISTS);
+                # v1 checksum row stays as history.
                 cur.execute("COMMIT")
             except Exception:
                 cur.execute("ROLLBACK")
@@ -361,6 +429,64 @@ class SQLiteResearchStorageAdapter:
                         allow_nan=False),
              payload.get("reason") or payload.get("note", ""),
              payload.get("parent_decision_id", "")))
+
+    def append_logs_and_snapshot(self, rows: list[dict], tab: str,
+                                 snapshot: dict) -> list[str]:
+        """Log append + DECISION mirror + projection in ONE transaction.
+        A crash/failure anywhere rolls back everything (atomicity)."""
+        if not rows:
+            return []
+        dedupes = [r.get("dedupe_key") for r in rows]
+        if len(set(dedupes)) != len(dedupes):
+            raise DuplicateDedupeError(sorted(
+                {d for d in dedupes if dedupes.count(d) > 1}))
+        for row in rows:
+            self._validate_row(row)
+        table = self._table(tab)
+        normalized = normalize_snapshot(tab, snapshot)
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                existing = [r[0] for r in cur.execute(
+                    "SELECT dedupe_key FROM research_log WHERE dedupe_key IN (%s)"
+                    % ",".join("?" * len(dedupes)), dedupes)]
+                if existing:
+                    raise DuplicateDedupeError(sorted(existing))
+                for row in rows:
+                    cur.execute(
+                        """INSERT INTO research_log (log_id, seq, entity_type,
+                           entity_id, data_layer, record_type, parent_log_id,
+                           source, source_url, module, module_version,
+                           dedupe_key, content_hash, data_origin, created_at,
+                           payload_json)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (row["log_id"], int(row["seq"]), row["entity_type"],
+                         row["entity_id"], row["data_layer"], row["record_type"],
+                         row.get("parent_log_id", "") or "",
+                         row.get("source", "") or "",
+                         row.get("source_url", "") or "",
+                         row.get("module", "") or "",
+                         row.get("module_version", "") or "",
+                         row["dedupe_key"], row["content_hash"],
+                         row.get("data_origin", "mock") or "mock",
+                         row["created_at"], row["payload_json"]))
+                    if row["data_layer"] == "DECISION":
+                        self._insert_decision(cur, row)
+                self._upsert_snapshot_locked(cur, tab, table, normalized)
+                cur.execute("COMMIT")
+            except DuplicateDedupeError:
+                cur.execute("ROLLBACK")
+                raise
+            except sqlite3.IntegrityError as exc:
+                cur.execute("ROLLBACK")
+                if "dedupe_key" in str(exc):
+                    raise DuplicateDedupeError(dedupes) from exc
+                raise StoreError(f"SQLite atomic commit failed: {exc}") from exc
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return [r["log_id"] for r in rows]
 
     def find_log_by_dedupe(self, dedupe_key: str) -> dict | None:
         with self._lock:

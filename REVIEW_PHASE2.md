@@ -317,3 +317,14 @@ PASS/FAIL/UNKNOWN, shadow mặc định, kill switch, DECISION automation
 actor_type=automation), UI pastel đủ tab trong `app/main.py`.
 Test: xem `tests/test_architecture_freeze.py`. Research vẫn MOCK;
 Phase 3 nguồn thật (Google Trends...), Phase 4 Claude thật chưa nối.
+
+## Vòng sửa review Architecture Freeze (Nong) + yêu cầu Káo
+
+P0 authorization service (đăng nhập chủ app session+CSRF, scope riêng,
+record phạm vi/thời hạn), policy hash/effective re-verify fail closed,
+evidence_log_ids từ Mu-verified logs. P1 log+projection một transaction,
+restore reload cùng ResearchSystem, backup scheduler + pre-migration
+backup, quarantine fail closed, auto_run thống nhất 3 entity.
+Bổ sung Connection Center (browser/API/mock, secret reference only),
+Source Registry ưu tiên TikTok/Facebook, export bundle share-app-only.
+Kết quả: 208 passed, 1 skipped. Research vẫn mock, chưa nối Claude thật.

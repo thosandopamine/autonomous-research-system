@@ -32,3 +32,15 @@ file đính kèm rời.
 ```bash
 .venv/bin/python -m pytest -q
 ```
+
+## Cập nhật review Nong + Connection Center
+
+- Cấp quyền automation yêu cầu đăng nhập chủ app (session + CSRF),
+  scope `auto_approve`/`auto_run` cấp riêng, hash/hiệu lực kiểm tra lại
+  mỗi lần evaluate, fail closed khi lệch/hết hạn.
+- Connection Center (`/connections`): chọn kết nối Claude qua trình
+  duyệt Muse, API (chỉ tham chiếu `env:`/`vault:`, không lưu key), hoặc
+  mock/thủ công. Source Registry (`/sources`) ưu tiên TikTok/Facebook
+  cho affiliate/content, chưa scrape/chưa nối thật.
+- Share chỉ bê app đi: Export Center có bundle bàn giao đóng gói trong
+  app. Test hiện tại: 208 passed, 1 skipped.
