@@ -16,12 +16,15 @@ Guardrails:
   expected_title == MASTER_SPREADSHEET_TITLE (ARS_MASTER). Any other
   expected_title is refused at construction, before any transport call,
   and _guard_write re-validates identity + actual title before writing.
-  Identity/grant are locked at construction in a frozen _WriteIdentity
-  held in a module-private WeakKeyDictionary registry keyed by the
-  adapter instance -- never in an assignable instance attribute. Every
-  write path reads identity only from that registry, so replacing
-  adapter._write_identity (setattr, __dict__ planting, object.__setattr__)
-  or flipping public allow_master/expected_title cannot widen the grant. The v1 test spreadsheet is
+  Identity/grant are locked at construction as an immutable primitive
+  tuple (allow_master, expected_title) in a module-private
+  WeakKeyDictionary registry keyed by the adapter instance -- never in
+  an assignable instance attribute, and never as a mutable object.
+  adapter._write_identity returns a fresh _WriteIdentity view on every
+  read; mutating that view (even via object.__setattr__) cannot reach
+  the registry tuple. Every write path re-reads and re-validates the
+  tuple, so replacing adapter._write_identity or flipping public
+  allow_master/expected_title cannot widen the grant. The v1 test spreadsheet is
   never reused or repaired. Automated tests therefore cannot write a
   Master sheet by relabelling expected_title.
 - Schema mismatch (missing/extra tabs, wrong headers) raises
@@ -138,11 +141,12 @@ class CliSheetsTransport:
 
 @dataclass(frozen=True)
 class _WriteIdentity:
-    """Write grant locked at adapter construction (Nong P0).
+    """Disposable view of the write grant locked at construction (Nong P0).
 
-    Instances live only in the module-private registry below, keyed by
-    adapter. _guard_write decides ONLY from the registered identity,
-    never from any instance attribute.
+    A NEW instance is built from the registry tuple on every read; it is
+    never stored in the registry. Mutating a view -- including via
+    object.__setattr__ on the frozen dataclass -- therefore cannot
+    affect the registered grant or any write path.
     """
 
     allow_master: bool
@@ -165,22 +169,40 @@ class _WriteIdentity:
 
 
 # Module-private write-identity registry (Nong P0): the grant source of
-# truth is NOT an instance attribute. Keyed weakly by adapter instance,
-# so entries vanish with the adapter; nothing assignable on the instance
-# (including _write_identity itself) can replace the registered grant.
-_WRITE_IDENTITY_REGISTRY: "weakref.WeakKeyDictionary[GoogleSheetsAdapter, _WriteIdentity]" = (
+# truth is NOT an instance attribute and NOT a mutable object. Values are
+# immutable primitive tuples (allow_master: bool, expected_title: str)
+# only, so there is no registered object a caller could obtain and mutate
+# in place. Keyed weakly by adapter instance, so entries vanish with the
+# adapter; nothing assignable on the instance (including _write_identity
+# itself) can replace the registered grant.
+_WRITE_IDENTITY_REGISTRY: (
+    "weakref.WeakKeyDictionary[GoogleSheetsAdapter, tuple[bool, str]]") = (
     weakref.WeakKeyDictionary())
 _WRITE_IDENTITY_LOCK = threading.Lock()
 
 
 def _locked_identity(adapter: "GoogleSheetsAdapter") -> _WriteIdentity:
-    """Registered write identity for adapter; fail closed if absent
-    (e.g. an unregistered copy), never fall back to instance state."""
+    """Fresh _WriteIdentity view built from the registry tuple.
+
+    Reads the immutable (allow_master, expected_title) tuple, validates
+    its shape and canonical grant, and returns a NEW view object every
+    call. Fail closed if absent/malformed (e.g. an unregistered copy);
+    never fall back to instance state or a previously returned view.
+    """
     with _WRITE_IDENTITY_LOCK:
-        identity = _WRITE_IDENTITY_REGISTRY.get(adapter)
-    if identity is None:
+        registered = _WRITE_IDENTITY_REGISTRY.get(adapter)
+    if registered is None:
         raise StoreError(
             "refusing to write: adapter has no registered write identity")
+    if type(registered) is not tuple or len(registered) != 2 or \
+            type(registered[0]) is not bool or \
+            type(registered[1]) is not str:
+        raise StoreError(
+            "refusing to write: registered write identity is not an "
+            "immutable (bool, str) tuple")
+    identity = _WriteIdentity(allow_master=registered[0],
+                              expected_title=registered[1])
+    identity.validate()
     return identity
 
 
@@ -214,12 +236,13 @@ class GoogleSheetsAdapter:
                    f"expected_title={MASTER_SPREADSHEET_TITLE!r}"))
         self.spreadsheet_id = spreadsheet_id
         self.transport = transport or CliSheetsTransport()
-        # P0: register identity/grant in the module-private registry NOW.
-        # It is deliberately NOT stored on the instance: replacing
-        # adapter._write_identity afterwards cannot affect any write path.
+        # P0: register identity/grant in the module-private registry NOW,
+        # as an immutable primitive tuple only. It is deliberately NOT
+        # stored on the instance and NOT stored as an object: replacing
+        # adapter._write_identity or mutating a returned view afterwards
+        # cannot affect any write path.
         with _WRITE_IDENTITY_LOCK:
-            _WRITE_IDENTITY_REGISTRY[self] = _WriteIdentity(
-                allow_master=allow_master, expected_title=expected_title)
+            _WRITE_IDENTITY_REGISTRY[self] = (allow_master, expected_title)
         self._metadata: dict | None = None
         self._schema_checked = False
         self._cache: dict[str, list[tuple[int, dict]]] = {}
@@ -228,9 +251,10 @@ class GoogleSheetsAdapter:
     # -- locked write identity (read-only views over the registry) ----------
     @property
     def _write_identity(self) -> _WriteIdentity:
-        # Read-only view derived from the registry. Assigning to it is
-        # refused, and even planting __dict__['_write_identity'] cannot
-        # shadow this data descriptor or influence _guard_write.
+        # Fresh disposable view built from the registry tuple on EVERY
+        # read. Assigning to it is refused; planting
+        # __dict__['_write_identity'] cannot shadow this data descriptor;
+        # mutating the returned view cannot reach the registry.
         return _locked_identity(self)
 
     @_write_identity.setter
@@ -317,11 +341,11 @@ class GoogleSheetsAdapter:
         self._schema_checked = True
 
     def _guard_write(self) -> None:
-        # P0: decide ONLY from the registry identity locked at
-        # construction. No instance attribute -- public names or
-        # _write_identity itself, however planted -- is consulted.
+        # P0: decide ONLY from the registry tuple locked at construction,
+        # re-read and re-validated here. No instance attribute -- public
+        # names, _write_identity itself, or any previously returned view,
+        # however mutated -- is consulted.
         identity = _locked_identity(self)
-        identity.validate()
         # Schema mismatch refuses writes and is never auto-fixed, Master
         # included.
         self.ensure_schema()

@@ -697,11 +697,15 @@ def test_write_boundary_replacing_write_identity_cannot_bypass(tamper):
             object.__setattr__(adapter, "_write_identity", forged)
     else:
         adapter.__dict__["_write_identity"] = forged
-    # Registry identity untouched by every tampering route.
+    # Registry tuple untouched by every tampering route; the property
+    # returns a fresh view, never a stored object.
     registered = _WRITE_IDENTITY_REGISTRY[adapter]
-    assert registered.allow_master is False
-    assert registered.expected_title == TEST_SPREADSHEET_TITLE
-    assert adapter._write_identity is registered
+    assert registered == (False, TEST_SPREADSHEET_TITLE)
+    assert type(registered) is tuple
+    view = adapter._write_identity
+    assert view.allow_master is False
+    assert view.expected_title == TEST_SPREADSHEET_TITLE
+    assert adapter._write_identity is not view
     assert adapter.allow_master is False
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
     log_row = make_log(EntityType.SERIES, "ser_1", "tamper:1").to_row()
@@ -723,7 +727,8 @@ def test_write_boundary_registry_identity_survives_all_tampering():
     for setter in (setattr, object.__setattr__):
         with pytest.raises(AttributeError):
             setter(adapter, "_write_identity", forged)
-    assert _WRITE_IDENTITY_REGISTRY[adapter] is original
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == original
+    assert type(_WRITE_IDENTITY_REGISTRY[adapter]) is tuple
     assert adapter.config == {
         "spreadsheet_id": "master-id",
         "expected_title": TEST_SPREADSHEET_TITLE,
@@ -732,6 +737,35 @@ def test_write_boundary_registry_identity_survives_all_tampering():
     with pytest.raises(Exception, match="locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
+
+
+def test_write_boundary_mutating_returned_identity_view_cannot_bypass():
+    # Nong P0: registry must not hand out the stored grant object.
+    # Mutating the returned _WriteIdentity view in place -- both fields,
+    # via object.__setattr__ -- must not widen a test-mode adapter into
+    # writing a Master-titled, schema-valid spreadsheet.
+    transport = TrackingTransport(title="ARS_MASTER")
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    identity = adapter._write_identity
+    object.__setattr__(identity, "allow_master", True)
+    object.__setattr__(identity, "expected_title", "ARS_MASTER")
+    assert identity.allow_master is True  # the disposable view changed...
+    # ...but the registry tuple is intact and a fresh read is the
+    # original test grant, a different object from the mutated view.
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == (False, TEST_SPREADSHEET_TITLE)
+    fresh = adapter._write_identity
+    assert fresh is not identity
+    assert fresh.allow_master is False
+    assert fresh.expected_title == TEST_SPREADSHEET_TITLE
+    assert adapter.allow_master is False
+    assert adapter.expected_title == TEST_SPREADSHEET_TITLE
+    log_row = make_log(EntityType.SERIES, "ser_1", "view-tamper:1").to_row()
+    with pytest.raises(Exception, match="locked title"):
+        adapter.append_logs([log_row])
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == (False, TEST_SPREADSHEET_TITLE)
 
 
 def test_write_boundary_ensure_test_spreadsheet_refuses_master_title(

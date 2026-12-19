@@ -243,3 +243,31 @@ Kết quả: `.venv/bin/python -m pytest -q` → **171 passed, 1 skipped**
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## Vòng sửa: registry chỉ lưu tuple bất biến (Nong P0)
+
+Nong FAIL tiếp vì registry lưu chính `_WriteIdentity` object và property
+`adapter._write_identity` trả object đó; caller dùng `object.__setattr__`
+sửa `allow_master`/`expected_title` ngay trong registry. Đã sửa:
+
+- `_WRITE_IDENTITY_REGISTRY` chỉ lưu immutable primitive tuple
+  `(allow_master: bool, expected_title: str)`, không lưu object nào.
+- Property `_write_identity` tạo `_WriteIdentity` view mới mỗi lần đọc;
+  sửa view (kể cả `object.__setattr__` cả hai field) không chạm registry.
+- `_locked_identity()` đọc tuple từ registry, validate shape
+  `(bool, str)` + canonical grant rồi mới dựng view; `_guard_write()`
+  (qua `append_logs`/`upsert_snapshot`) và `ensure_test_spreadsheet()`
+  đều qua cơ chế này, fail closed khi thiếu/sai dạng đăng ký.
+- Regression mới:
+  `test_write_boundary_mutating_returned_identity_view_cannot_bypass` —
+  lấy view, `object.__setattr__` thành `True`/`ARS_MASTER` trên
+  spreadsheet title `ARS_MASTER` schema hợp lệ; `append_logs` và
+  `upsert_snapshot` đều bị từ chối, `transport.write_calls == 0`,
+  registry tuple nguyên vẹn `(False, ARS_PHASE2_INTEGRATION_TEST_V2)`,
+  đọc lại property cho identity test gốc (object khác view đã sửa).
+
+Kết quả: `.venv/bin/python -m pytest -q` → **172 passed, 1 skipped**
+(skip = contract Sheets thật, chờ duyệt). Chi tiết: `TEST_OUTPUT_P20.txt`.
+
+Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
+spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.

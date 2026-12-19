@@ -1,8 +1,8 @@
 $ .venv/bin/python -m pytest -q
 ..s..................................................................... [ 41%]
 ........................................................................ [ 83%]
-............................                                             [100%]
-171 passed, 1 skipped in 2.61s
+.............................                                            [100%]
+172 passed, 1 skipped in 2.74s
 
 $ .venv/bin/python -m pytest --collect-only -q
 tests/test_p20_contracts.py::test_both_adapters_implement_contract
@@ -135,6 +135,7 @@ tests/test_p20_final_review.py::test_write_boundary_replacing_write_identity_can
 tests/test_p20_final_review.py::test_write_boundary_replacing_write_identity_cannot_bypass[dict_plant]
 tests/test_p20_final_review.py::test_write_boundary_replacing_write_identity_cannot_bypass[object_setattr]
 tests/test_p20_final_review.py::test_write_boundary_registry_identity_survives_all_tampering
+tests/test_p20_final_review.py::test_write_boundary_mutating_returned_identity_view_cannot_bypass
 tests/test_p20_final_review.py::test_write_boundary_ensure_test_spreadsheet_refuses_master_title
 tests/test_p20_final_review.py::test_p03_duplicate_persisted_seq_group_all_invalid_no_survivor
 tests/test_p20_final_review.py::test_p03_duplicate_group_schema_invalid_member_quarantined_audited
@@ -178,4 +179,4 @@ tests/test_phase2.py::test_evidence_copied_sources_not_independent
 tests/test_phase2.py::test_evidence_missing_or_single_nonprimary_rejected
 tests/test_phase2.py::test_decision_layer_immutable_append_readback_before_snapshot
 
-172 tests collected in 0.07s
+173 tests collected in 0.10s

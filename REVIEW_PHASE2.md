@@ -245,3 +245,17 @@ read-only suy từ registry, tamper bằng setattr/__dict__/object.__setattr__
 
 Test: 171 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
 đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
+
+### Re-review: registry tuple bất biến
+
+Nong FAIL tiếp vì registry lưu `_WriteIdentity` object và property trả
+chính object đó, sửa tại chỗ bằng `object.__setattr__` được. Đã đổi
+registry sang chỉ lưu immutable tuple `(allow_master, expected_title)`;
+property `_write_identity` dựng view mới mỗi lần đọc, `_locked_identity()`
+đọc tuple + validate lại cho mọi đường ghi
+(`append_logs`/`upsert_snapshot`/`ensure_test_spreadsheet`). Regression
+mới sửa cả hai field trên view trả về: ghi bị từ chối,
+`write_calls == 0`, registry tuple nguyên vẹn, đọc lại cho identity gốc.
+
+Test: 172 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
+đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
