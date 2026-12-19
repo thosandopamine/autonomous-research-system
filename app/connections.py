@@ -356,3 +356,20 @@ class ConnectionCenter:
             "research_mode": "mock",  # until Phase 3/4 connectors land
         })
         return conn
+
+# -- Muse login inside the app (Káo: login once, persistent session) -------
+MUSE_LOGIN_URL = "https://muse.ai/login"
+CLAUDE_LOGIN_URL = "https://claude.ai/login"
+
+
+def muse_login_entry() -> dict:
+    """In-app login entry: opens the official Muse page; the app never
+    collects a password. After login the session reference lives in the
+    app vault (env:/vault: ref only) and persists across restarts —
+    asked again only on cache clear / logout / revoked session. A
+    person receiving the shared app does exactly the same with their
+    own account; each user's session/data stay in their own app."""
+    return {"login_url": MUSE_LOGIN_URL, "claude_login_url": CLAUDE_LOGIN_URL,
+            "collects_password": False, "persistent_session": True,
+            "relogin_triggers": ["cache_cleared", "logout", "session_revoked"],
+            "session_storage": "app_vault_reference_only"}

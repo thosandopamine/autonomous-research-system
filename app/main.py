@@ -19,7 +19,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from .auth import AuthError, LoginLockedError, OwnerAuth
 from .automation import PolicyEngine
-from .connections import ConnectionCenter, ConnectionError_
+from .connections import ConnectionCenter, ConnectionError_, muse_login_entry
+from . import flow as flow_mod
 from .backup import BackupError, BackupService
 from .engine import ResearchSystem, WorkflowBlocked
 from .export_service import ExportService
@@ -81,8 +82,8 @@ button.soft{background:#ffe4ec;color:#3e3048}
 input,select{border:2px solid #f3d9e8;border-radius:14px;padding:10px;margin:4px}
 a.btn{display:inline-block;background:#8cc8ff;color:#fff;border-radius:16px;padding:10px 18px;font-weight:700;text-decoration:none;margin:4px}
 """
-NAV = [("/", "Tổng quan"), ("/series", "Series"), ("/episodes", "Episodes"),
-       ("/products", "Products"), ("/approvals", "Approval Center"),
+NAV = [("/", "Tổng quan"), ("/trends", "Trends"), ("/series", "Series"), ("/episodes", "Episodes"),
+       ("/characters", "Characters"), ("/products", "Products"), ("/content", "Content"), ("/approvals", "Approval Center"),
        ("/automation", "Automation"), ("/connections", "Connection Center"),
        ("/sources", "Source Registry"), ("/github", "GitHub / Agents"),
        ("/export", "Export Center"),
@@ -270,7 +271,22 @@ def overview(request: Request):
                              ("Episodes", counts["episode"]),
                              ("Products", counts["product"]),
                              ("Chờ Káo duyệt", waiting)])
-    body = f"""<p class='muted'>Nhập keyword, Cạp Cạp lo phần còn lại.
+    trend_result = flow_mod.fetch_trends()
+    trend_rows = flow_mod.public_trend_rows(trend_result)
+    if trend_rows:
+        trends_html = "".join(
+            f"<div class='card'><b>{esc(t['keyword'])}</b> "
+            f"<span class='muted'>{esc(t['trend_metric'] or 'INSUFFICIENT_DATA')}"
+            f" · relevance {esc(t['commercial_relevance'])}</span>"
+            f"<form method='post' action='/keyword'>{csrf_field(request)}"
+            f"<input type='hidden' name='keyword' value='{esc(t['keyword'])}'>"
+            "<button class='soft'>Chọn trend này</button></form></div>"
+            for t in trend_rows)
+    else:
+        trends_html = ("<div class='card muted'>INSUFFICIENT_DATA — chưa có "
+                       "trend thương mại nào sau lọc; không bù trend giả.</div>")
+    body = f"""<h2>3 trends đang thịnh (đã lọc)</h2>{trends_html}
+    <p class='muted'>Nhập keyword, Cạp Cạp lo phần còn lại.
     Research hiện là MOCK; nguồn thật Phase 3, Claude thật Phase 4.</p>
     <div class='card'><form method='post' action='/keyword'>{csrf_field(request)}
     <input name='keyword' size='48' placeholder='Nhập keyword… ví dụ: Tết cổ truyền' required>
@@ -279,6 +295,66 @@ def overview(request: Request):
     <div class='card'><b>Luồng dễ hiểu</b><p class='muted'>Keyword → Claude
     nghiên cứu → Mu kiểm chứng, chuẩn hóa → bộ lọc tự động hoặc Káo duyệt.</p></div>"""
     return page("Tổng quan", body, "/")
+
+
+def sheet_table(rows, columns):
+    """Sheet-like table: rows/columns, no source links."""
+    if not rows:
+        return "<div class='card muted'>(chưa có dữ liệu — INSUFFICIENT_DATA)</div>"
+    head = "".join(f"<th>{esc(c)}</th>" for c in columns)
+    body_rows = ""
+    for r in rows:
+        cells = ""
+        for c in columns:
+            v = r.get(c)
+            cells += f"<td>{esc(v if v is not None else '— thiếu')}</td>"
+        body_rows += f"<tr>{cells}</tr>"
+    return f"<table><tr>{head}</tr>{body_rows}</table>"
+
+
+def _flow_payloads(record_type):
+    out = []
+    import json as _json
+    for row in system.store.list_logs():
+        payload = row.get("payload") or _json.loads(
+            row.get("payload_json") or "{}")
+        if row.get("record_type") == record_type:
+            out.append(payload)
+    return out
+
+
+@app.get("/trends", response_class=HTMLResponse)
+def trends_page(request: Request, sort: str = "commercial_relevance"):
+    result = flow_mod.fetch_trends()
+    rows = flow_mod.sheet_rows(flow_mod.public_trend_rows(result), sort_by=sort)
+    body = ("<p class='muted'>Tối đa 3 trends đã lọc; thiếu thì hiện ít hơn, "
+            "không bù trend giả. Sắp xếp: ?sort=commercial_relevance</p>"
+            + sheet_table(rows, ["keyword", "trend_metric", "trend_direction",
+                                 "commercial_relevance", "evidence_status",
+                                 "filter_reason"]))
+    return page("Trends", body, "/trends")
+
+
+@app.get("/characters", response_class=HTMLResponse)
+def characters_page(request: Request):
+    rows = [p["character"] for p in _flow_payloads("flow_plan")
+            if p.get("character")]
+    return page("Characters", "<p class='muted'>Hồ sơ nhân vật/mascot "
+                "xuyên suốt series (MOCK).</p>"
+                + sheet_table(rows, ["name", "series", "personality", "role"]),
+                "/characters")
+
+
+@app.get("/content", response_class=HTMLResponse)
+def content_page(request: Request):
+    rows = [p["content_package"] for p in _flow_payloads("content_package")]
+    flat = [{**r, "schedule_status": (r.get("schedule") or {}).get("status")}
+            for r in rows]
+    return page("Content", "<p class='muted'>Chỉ từ Series/Episode/Product "
+                "đã duyệt; lịch đăng là PROPOSED_SCHEDULE.</p>"
+                + sheet_table(flat, ["series_title", "episode_title",
+                                     "product_name", "hook", "caption",
+                                     "schedule_status"]), "/content")
 
 
 @app.get("/series", response_class=HTMLResponse)
@@ -304,11 +380,28 @@ def episodes_page(request: Request):
 
 
 @app.get("/products", response_class=HTMLResponse)
-def products_page(request: Request):
-    return page("Products", "<p class='muted'>Sản phẩm liên kết nhiều Episode; "
-                "duyệt độc lập với Episode.</p>"
-                + entity_table(EntityType.PRODUCT, request),
-                "/products")
+def products_page(request: Request, sort: str = "win_score",
+                  min_win_score: float = 0):
+    candidates = []
+    for p in _flow_payloads("flow_plan"):
+        candidates += p.get("product_candidates", [])
+    rows = flow_mod.sheet_rows(
+        candidates, sort_by=sort,
+        filters={"win_score": min_win_score} if min_win_score else None)
+    body = ("<p class='muted'>Bảng sản phẩm tiềm năng kiểu Sheet (đã lọc "
+            "một lần, Káo xem kỹ rồi duyệt tay hoặc tự động qua bộ lọc). "
+            "Thiếu dữ liệu ghi thiếu; Win Score INCOMPLETE không tự qua lọc. "
+            "Lọc: ?min_win_score=75 · Sắp xếp: ?sort=rating</p>"
+            + sheet_table(rows, ["name", "price", "currency",
+                                 "commission_rate",
+                                 "commission_amount_expected",
+                                 "purchase_count", "rating", "review_count",
+                                 "shop", "episode_fit", "win_score",
+                                 "win_score_status", "data_completeness",
+                                 "evidence_status", "reason",
+                                 "decision_status"])
+            + entity_table(EntityType.PRODUCT, request))
+    return page("Products", body, "/products")
 
 
 @app.get("/results", response_class=HTMLResponse)
@@ -443,7 +536,17 @@ def export_report():
 @app.get("/connections", response_class=HTMLResponse)
 def connections_page(request: Request):
     status = connections.status()
-    body = f"""<p class='muted'>Chọn kiểu kết nối Claude: trình duyệt Muse
+    login_entry = muse_login_entry()
+    body = f"""<div class='card'><b>Đăng nhập Muse ngay trong app</b>
+    <p class='muted'>Đăng nhập một lần rồi thôi; phiên lưu bền vững trong
+    kho app, chỉ hỏi lại khi xóa cache/đăng xuất/phiên bị thu hồi.
+    App không thu/lưu mật khẩu. Người được share app thao tác y như vậy
+    với tài khoản của họ.</p>
+    <a class='btn' href='{esc(login_entry['login_url'])}' target='_blank'
+    rel='noopener'>Đăng nhập Muse</a>
+    <a class='btn' href='{esc(login_entry['claude_login_url'])}'
+    target='_blank' rel='noopener'>Đăng nhập Claude</a></div>
+    <p class='muted'>Chọn kiểu kết nối Claude: trình duyệt Muse
     (đăng nhập một lần rồi tự chạy), API (key chỉ qua tham chiếu kho an toàn),
     hoặc mock/thủ công. Research hiện vẫn MOCK.</p>
     <div class='card'><b>Trạng thái:</b> mode {esc(status['mode'])} ·

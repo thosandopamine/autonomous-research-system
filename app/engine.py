@@ -27,6 +27,7 @@ from .modules import (
 )
 from .sqlite_ops import OperationalStore
 from .storage import ResearchStore
+from . import flow as flow_mod
 
 
 class WorkflowBlocked(Exception):
@@ -270,7 +271,25 @@ class ResearchSystem:
             raise ValueError("keyword must not be empty")
         series_id = self.create_series(
             keyword, idea=f"Keyword intake: {keyword}")
-        return self.run_series(series_id)
+        # Káo flow: keep original + normalized keyword and mock Series
+        # proposals (fact/idea/cultural-claim separated) in the log;
+        # provenance stays internal, main tables show no source links.
+        log = ResearchLog(
+            entity_type=EntityType.SERIES, entity_id=series_id,
+            data_layer=DataLayer.ANALYSIS, record_type="keyword_proposals",
+            payload={"keyword_original": keyword,
+                     "keyword_normalized": flow_mod.normalize_keyword(keyword),
+                     "series_proposals": flow_mod.propose_series(keyword),
+                     "character": flow_mod.propose_character(keyword),
+                     "data_origin": "mock", "snapshot": {}},
+            dedupe_key=f"keyword-proposals:{series_id}",
+            module="flow", source="mock")
+        self.store.commit_log_and_snapshot(log)
+        result = self.run_series(series_id)
+        result["keyword_original"] = keyword
+        result["keyword_normalized"] = flow_mod.normalize_keyword(keyword)
+        result["series_proposals"] = flow_mod.propose_series(keyword)
+        return result
 
     def continue_after_series_approval(self, series_id: str) -> dict:
         """After the USER approves a Series, auto-develop Episode and Product
@@ -302,6 +321,23 @@ class ResearchSystem:
         product_id = product["id"] if product else self.create_product(
             product_title, idea=f"Tự động đề xuất tích hợp vào {episode_title}")
         self.links.link(episode_id, product_id)  # idempotent candidate link
+        # Káo flow enrichment (mock): episode plan, character profile,
+        # winning-product sheet rows with Win Score/completeness.
+        already = any(r.get("record_type") == "flow_plan"
+                      for r in self.store.list_logs(
+                          EntityType.SERIES, series_id))
+        flow_log = None if already else ResearchLog(
+            entity_type=EntityType.SERIES, entity_id=series_id,
+            data_layer=DataLayer.ANALYSIS, record_type="flow_plan",
+            payload={"episode_plan": flow_mod.propose_episodes(title),
+                     "character": flow_mod.propose_character(title),
+                     "product_candidates": flow_mod.propose_products(
+                         episode_title),
+                     "data_origin": "mock", "snapshot": {}},
+            dedupe_key=f"flow-plan:{series_id}:{episode_id}:{product_id}",
+            module="flow", source="mock")
+        if flow_log is not None:
+            self.store.commit_log_and_snapshot(flow_log)
         for entity_type, entity_id in ((EntityType.EPISODE, episode_id),
                                        (EntityType.PRODUCT, product_id)):
             snap = self.store.get_snapshot(entity_type, entity_id)
@@ -312,6 +348,27 @@ class ResearchSystem:
             "episode": self.store.get_snapshot(EntityType.EPISODE, episode_id),
             "product": self.store.get_snapshot(EntityType.PRODUCT, product_id),
         }
+
+    def build_content(self, series_id: str, episode_id: str,
+                      product_id: str | None = None) -> dict:
+        """Content only from approved Series/Episode (+ optional Product)."""
+        series = self.store.get_snapshot(EntityType.SERIES, series_id)
+        episode = self.store.get_snapshot(EntityType.EPISODE, episode_id)
+        product = (self.store.get_snapshot(EntityType.PRODUCT, product_id)
+                   if product_id else None)
+        if not series or not episode or (product_id and not product):
+            raise KeyError("series/episode/product not found")
+        package = flow_mod.build_content_package(
+            series, episode,
+            {**product, "name": product.get("title")} if product else None)
+        log = ResearchLog(
+            entity_type=EntityType.EPISODE, entity_id=episode_id,
+            data_layer=DataLayer.ANALYSIS, record_type="content_package",
+            payload={"content_package": package, "snapshot": {}},
+            dedupe_key=f"content:{episode_id}:{product_id or 'none'}:{new_id('c')}",
+            module="flow", source="mock")
+        self.store.commit_log_and_snapshot(log)
+        return package
 
     def rank_episodes(self, episodes: list | None = None) -> list:
         """Episode ranking by editorial_score only (never commercial)."""

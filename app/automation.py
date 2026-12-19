@@ -22,7 +22,15 @@ RULE_FIELDS = {
     "min_evidence_count": ("evidence_count", "min"),
     "required_data_quality": ("data_quality", "eq"),
     "allowed_categories": ("category", "in"),
+    # Káo product filter (Nong sample): win/rating/commission/completeness/fit
+    "min_win_score": ("win_score", "min"),
+    "min_rating": ("rating", "min"),
+    "min_commission_rate": ("commission_rate", "min"),
+    "min_data_completeness": ("data_completeness", "min"),
+    "min_episode_fit": ("episode_fit", "min"),
+    "required_evidence_status": ("evidence_status", "eq"),
 }
+AUTO_MODES = ("AUTO_APPROVE", "AUTO_EXECUTE", "MANUAL_REVIEW")
 
 
 class PolicyEngine:
@@ -326,7 +334,10 @@ class PolicyEngine:
             base_blocked = (
                 not policy["enabled"] or policy["mode"] != "live"
                 or auth is None or self.kill_switch_on(entity_type.value)
-                or snapshot.get("data_quality") == "insufficient_data")
+                or snapshot.get("data_quality") == "insufficient_data"
+                # INCOMPLETE win score / insufficient evidence: fail closed
+                or snapshot.get("win_score_status") == "INCOMPLETE"
+                or snapshot.get("evidence_status") == "INSUFFICIENT_DATA")
             if evaluation["outcome"] == "PASS" and not base_blocked:
                 if "auto_approve" in scopes and policy["auto_approve"] and \
                         snapshot.get("approval_status") == "pending":
