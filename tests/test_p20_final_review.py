@@ -779,9 +779,11 @@ class MultiIdTransport(TrackingTransport):
     def __init__(self):
         super().__init__(title=TEST_SPREADSHEET_TITLE)
         self.write_targets = []
+        self.metadata_calls = 0
 
     def get_spreadsheet(self, spreadsheet_id):
         self.calls += 1
+        self.metadata_calls += 1
         result = FakeTransport.get_spreadsheet(self, spreadsheet_id)
         result["properties"]["title"] = self.TITLES[spreadsheet_id]
         return result
@@ -835,14 +837,98 @@ def test_write_boundary_untampered_adapter_writes_only_locked_id():
     transport = MultiIdTransport()
     adapter = GoogleSheetsAdapter("test-id", transport=transport)
     adapter.ensure_schema()
+    # Clean adapter still writes: the guard fetches fresh metadata for
+    # the locked test-id on every write and sees the test title.
+    metadata_calls_before = transport.metadata_calls
     log_row = make_log(EntityType.SERIES, "ser_1", "locked:1").to_row()
     adapter.append_logs([log_row])
+    assert transport.metadata_calls > metadata_calls_before
+    metadata_calls_before = transport.metadata_calls
     adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.metadata_calls > metadata_calls_before
     assert transport.write_targets == ["test-id", "test-id"]
     # Metadata cache is tagged with the locked ID and describes it.
     assert adapter._metadata_id == "test-id"
     assert adapter.metadata()["spreadsheetId"] == "test-id"
     assert adapter._schema_checked_id == "test-id"
+
+
+def test_write_boundary_mutating_returned_metadata_cannot_bypass():
+    # Nong P0 metadata-cache forgery: metadata() must return a deep
+    # copy. Retitling the returned dict of a test-mode adapter pointing
+    # at a schema-valid ARS_MASTER must not poison the internal cache,
+    # and the guard must re-fetch the real title before writing.
+    transport = MultiIdTransport()
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    adapter.ensure_schema()  # caches filled; actual title is ARS_MASTER
+    returned = adapter.metadata()
+    assert returned["properties"]["title"] == "ARS_MASTER"
+    returned["properties"]["title"] = TEST_SPREADSHEET_TITLE
+    returned["spreadsheetId"] = "test-id"
+    # Internal cache untouched; a fresh read still shows Master.
+    assert adapter._metadata["properties"]["title"] == "ARS_MASTER"
+    assert adapter.metadata()["properties"]["title"] == "ARS_MASTER"
+    assert adapter.title == "ARS_MASTER"
+    log_row = make_log(EntityType.SERIES, "ser_1", "meta-copy:1").to_row()
+    with pytest.raises(Exception, match="locked title"):
+        adapter.append_logs([log_row])
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+    assert transport.write_targets == []  # never master-id, never anywhere
+
+
+def test_write_boundary_forged_metadata_caches_cannot_bypass():
+    # Nong P0: forging _metadata/_metadata_id/_schema_checked_id via
+    # the instance dict must not skip guard verification. The guard
+    # fetches fresh metadata for the locked master-id, sees ARS_MASTER,
+    # and refuses both write paths with zero transport writes.
+    transport = MultiIdTransport()
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    adapter.ensure_schema()
+    adapter.__dict__["_metadata"] = {
+        "spreadsheetId": "master-id",
+        "spreadsheetUrl": "https://example.test/master-id",
+        "properties": {"title": TEST_SPREADSHEET_TITLE},
+        "sheets": [{"properties": {"title": tab, "sheetId": i}}
+                   for i, tab in enumerate(HEADERS)],
+    }
+    adapter.__dict__["_metadata_id"] = "master-id"
+    adapter.__dict__["_schema_checked_id"] = "master-id"
+    metadata_calls_before = transport.metadata_calls
+    log_row = make_log(EntityType.SERIES, "ser_1", "meta-forge:1").to_row()
+    with pytest.raises(Exception, match="locked title"):
+        adapter.append_logs([log_row])
+    # Guard really went back to the transport instead of trusting cache.
+    assert transport.metadata_calls > metadata_calls_before
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+    assert transport.write_targets == []
+
+
+def test_write_boundary_forged_schema_cache_cannot_skip_fresh_schema():
+    # Forged caches claiming canonical schema must not skip the fresh
+    # header re-validation before a write, even when the fresh title
+    # is the legitimate test title.
+    transport = MultiIdTransport()
+    transport.tabs["SERIES"][0] = ["wrong", "headers"]
+    adapter = GoogleSheetsAdapter("test-id", transport=transport)
+    adapter.__dict__["_metadata"] = {
+        "spreadsheetId": "test-id",
+        "properties": {"title": TEST_SPREADSHEET_TITLE},
+        "sheets": [{"properties": {"title": tab, "sheetId": i}}
+                   for i, tab in enumerate(HEADERS)],
+    }
+    adapter.__dict__["_metadata_id"] = "test-id"
+    adapter.__dict__["_schema_checked_id"] = "test-id"
+    log_row = make_log(EntityType.SERIES, "ser_1", "schema-forge:1").to_row()
+    with pytest.raises(Exception, match="header mismatch"):
+        adapter.append_logs([log_row])
+    with pytest.raises(Exception, match="header mismatch"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+    assert transport.write_targets == []
 
 
 def test_write_boundary_ensure_test_spreadsheet_refuses_master_title(

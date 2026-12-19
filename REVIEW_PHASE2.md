@@ -276,3 +276,21 @@ adapter không tamper chỉ ghi đúng ID đã khóa.
 
 Test: 176 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
 đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
+
+### Re-review: metadata cache giả mạo
+
+Nong FAIL tiếp vì `metadata()` trả dict cache nội bộ và guard tin
+`_metadata`/`_metadata_id`/`_schema_checked_id`: sửa dict trả về hoặc
+giả mạo cache qua instance dict có thể che title `ARS_MASTER` và bỏ
+qua schema check. Đã sửa: `metadata()` trả deep copy; `_guard_write()`
+fetch metadata tươi từ transport theo spreadsheet_id đã khóa mỗi lần
+ghi, xác minh title từ dữ liệu tươi và re-validate schema (tabs từ
+metadata tươi, headers đọc lại); cache chỉ cho đọc/hiển thị.
+`ensure_test_spreadsheet()` cũng gated trên metadata/schema tươi.
+Regression mới chứng minh cả hai đường giả mạo đều bị từ chối
+append/upsert với 0 transport write tới master-id, schema cache giả
+không bỏ qua được fresh header check, và adapter sạch test-id vẫn ghi
+đúng ID đã khóa.
+
+Test: 179 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
+đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.

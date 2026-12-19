@@ -1,8 +1,8 @@
 $ .venv/bin/python -m pytest -q
 ..s..................................................................... [ 40%]
-........................................................................ [ 81%]
-.................................                                        [100%]
-176 passed, 1 skipped in 2.35s
+........................................................................ [ 80%]
+....................................                                     [100%]
+179 passed, 1 skipped in 2.81s
 
 $ .venv/bin/python -m pytest --collect-only -q
 tests/test_p20_contracts.py::test_both_adapters_implement_contract
@@ -140,6 +140,9 @@ tests/test_p20_final_review.py::test_write_boundary_spreadsheet_id_tamper_cannot
 tests/test_p20_final_review.py::test_write_boundary_spreadsheet_id_tamper_cannot_retarget_to_master[object_setattr]
 tests/test_p20_final_review.py::test_write_boundary_spreadsheet_id_tamper_cannot_retarget_to_master[dict_plant]
 tests/test_p20_final_review.py::test_write_boundary_untampered_adapter_writes_only_locked_id
+tests/test_p20_final_review.py::test_write_boundary_mutating_returned_metadata_cannot_bypass
+tests/test_p20_final_review.py::test_write_boundary_forged_metadata_caches_cannot_bypass
+tests/test_p20_final_review.py::test_write_boundary_forged_schema_cache_cannot_skip_fresh_schema
 tests/test_p20_final_review.py::test_write_boundary_ensure_test_spreadsheet_refuses_master_title
 tests/test_p20_final_review.py::test_p03_duplicate_persisted_seq_group_all_invalid_no_survivor
 tests/test_p20_final_review.py::test_p03_duplicate_group_schema_invalid_member_quarantined_audited
@@ -183,4 +186,4 @@ tests/test_phase2.py::test_evidence_copied_sources_not_independent
 tests/test_phase2.py::test_evidence_missing_or_single_nonprimary_rejected
 tests/test_phase2.py::test_decision_layer_immutable_append_readback_before_snapshot
 
-177 tests collected in 0.06s
+180 tests collected in 0.07s

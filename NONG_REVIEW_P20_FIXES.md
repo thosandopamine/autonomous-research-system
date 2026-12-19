@@ -303,3 +303,38 @@ Kết quả: `.venv/bin/python -m pytest -q` → **176 passed, 1 skipped**
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## Vòng sửa: metadata cache giả mạo (Nong P0)
+
+Nong FAIL tiếp vì `metadata()` trả dict nội bộ (sửa title trên dict trả
+về làm độc cache) và `_guard_write()` tin `_metadata`/`_metadata_id`/
+`_schema_checked_id` cache: giả mạo các cache này qua instance dict có
+thể làm spreadsheet `ARS_MASTER` trông như test sheet và bỏ qua kiểm
+tra schema. Đã sửa:
+
+- `metadata()` luôn trả `copy.deepcopy`; metadata fetch từ transport
+  cũng deep-copy vào cache, không alias object của transport hay caller.
+- `_guard_write()` không đọc cache để quyết định quyền ghi: mỗi lần
+  ghi đều fetch metadata mới từ transport theo đúng spreadsheet_id đã
+  khóa trong registry, xác minh title từ metadata tươi, rồi
+  `_validate_schema_fresh()` re-validate tabs từ metadata tươi và
+  header rows đọc lại từ transport. Cache chỉ phục vụ đọc/hiển thị;
+  `_schema_checked_id` chỉ là hint cho đường đọc, không bao giờ được
+  guard dùng để bỏ qua xác minh.
+- `ensure_test_spreadsheet()` header writes và schema check cuối cũng
+  gated trên metadata/schema tươi theo ID đã khóa.
+- Regression mới: sửa title/spreadsheetId trên dict `metadata()` trả
+  về không đổi cache nội bộ; giả mạo trực tiếp
+  `_metadata`/`_metadata_id`/`_schema_checked_id` trên adapter test
+  mode trỏ `master-id` (title `ARS_MASTER`, schema hợp lệ) — cả
+  `append_logs` lẫn `upsert_snapshot` bị từ chối theo title tươi,
+  `write_calls == 0`, không write tới master-id; giả mạo schema cache
+  trên test-id có header sai vẫn bị fresh schema check chặn, 0 write;
+  adapter sạch test-id vẫn ghi được và guard fetch metadata tươi mỗi
+  lần ghi.
+
+Kết quả: `.venv/bin/python -m pytest -q` → **179 passed, 1 skipped**
+(skip = contract Sheets thật, chờ duyệt). Chi tiết: `TEST_OUTPUT_P20.txt`.
+
+Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
+spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.

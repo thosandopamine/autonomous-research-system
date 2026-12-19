@@ -32,7 +32,12 @@ Guardrails:
   or retargeting adapter.spreadsheet_id cannot widen the grant or move
   the write destination; any such tampering attempt (including a
   __dict__ plant differing from the registry) fails closed before any
-  transport write. The v1 test spreadsheet is
+  transport write. Metadata/schema caches are read/display aids only:
+  metadata() returns a deep copy, and _guard_write fetches fresh
+  metadata from the transport for the locked spreadsheet_id and
+  re-validates title and schema from that fresh data on every write,
+  so forging _metadata/_metadata_id/_schema_checked_id cannot skip
+  verification. The v1 test spreadsheet is
   never reused or repaired. Automated tests therefore cannot write a
   Master sheet by relabelling expected_title.
 - Schema mismatch (missing/extra tabs, wrong headers) raises
@@ -399,29 +404,63 @@ class GoogleSheetsAdapter:
     def url(self) -> str:
         return self.metadata().get("spreadsheetUrl", "")
 
+    def _fetch_metadata_fresh(self, locked_id: str) -> dict:
+        """Fetch metadata from the transport for the locked ID, now.
+
+        The fetched dict is deep-copied into the read/display cache and
+        another deep copy is returned, so neither the transport's object
+        nor a caller's mutations can alias the cache. This is the only
+        metadata source write decisions may use.
+        """
+        fetched = self.transport.get_spreadsheet(locked_id)
+        if not isinstance(fetched, dict):
+            raise StoreError(
+                "refusing to trust non-dict spreadsheet metadata for "
+                f"locked spreadsheet_id {locked_id!r}")
+        fetched_id = fetched.get("spreadsheetId")
+        if fetched_id is not None and fetched_id != locked_id:
+            raise StoreError(
+                f"refusing to trust metadata for spreadsheet "
+                f"{fetched_id!r}: locked spreadsheet_id is "
+                f"{locked_id!r}")
+        self._metadata = copy.deepcopy(fetched)
+        self._metadata_id = locked_id
+        return copy.deepcopy(fetched)
+
     def metadata(self, refresh: bool = False) -> dict:
+        # Read/display cache only; never a write-permission source.
         # Cache is bound to the locked spreadsheet_id: a cached entry
         # tagged with (or describing) any other ID is never trusted.
+        # Always returns a deep copy, so mutating the returned dict
+        # (e.g. retitling it) cannot poison the internal cache.
         locked_id = _locked_identity(self).spreadsheet_id
-        cached_id = (self._metadata.get("spreadsheetId")
-                     if self._metadata is not None else None)
-        if refresh or self._metadata is None or \
+        cached = self._metadata
+        cached_id = (cached.get("spreadsheetId")
+                     if isinstance(cached, dict) else None)
+        if refresh or not isinstance(cached, dict) or \
                 self._metadata_id != locked_id or \
                 (cached_id is not None and cached_id != locked_id):
-            fetched = self.transport.get_spreadsheet(locked_id)
-            fetched_id = fetched.get("spreadsheetId")
-            if fetched_id is not None and fetched_id != locked_id:
-                raise StoreError(
-                    f"refusing to trust metadata for spreadsheet "
-                    f"{fetched_id!r}: locked spreadsheet_id is "
-                    f"{locked_id!r}")
-            self._metadata = fetched
-            self._metadata_id = locked_id
-        return self._metadata
+            return self._fetch_metadata_fresh(locked_id)
+        return copy.deepcopy(cached)
+
+    @staticmethod
+    def _sheet_titles_from(metadata: dict) -> list[str]:
+        titles = []
+        sheets = metadata.get("sheets", []) \
+            if isinstance(metadata, dict) else []
+        if not isinstance(sheets, list):
+            raise SchemaMismatchError(
+                "spreadsheet metadata sheets is not a list; refusing "
+                "to auto-fix spreadsheet structure.")
+        for sheet in sheets:
+            properties = sheet.get("properties", {}) \
+                if isinstance(sheet, dict) else {}
+            titles.append(properties.get("title")
+                          if isinstance(properties, dict) else None)
+        return titles
 
     def sheet_titles(self) -> list[str]:
-        return [s["properties"]["title"]
-                for s in self.metadata().get("sheets", [])]
+        return self._sheet_titles_from(self.metadata())
 
     def health_check(self) -> dict:
         return {"ok": True, "adapter": "google_sheets",
@@ -432,23 +471,39 @@ class GoogleSheetsAdapter:
     def validate_schema(self) -> None:
         self.ensure_schema()
 
-    def ensure_schema(self) -> None:
-        """Verify exactly the 4 canonical tabs with canonical headers.
+    def _validate_schema_fresh(self, identity: _WriteIdentity,
+                               metadata: dict) -> None:
+        """Re-validate tabs/headers from fresh transport data.
 
-        Refuses (never auto-fixes) on any mismatch."""
-        locked_id = _locked_identity(self).spreadsheet_id
-        if self._schema_checked_id == locked_id:
-            return
-        titles = self.sheet_titles()
-        if sorted(titles) != sorted(TABLES):
+        ``metadata`` must be the just-fetched metadata for the locked
+        ID; header rows are re-read from the transport here. The
+        _schema_checked_id cache is written only as a read-path hint
+        after success and is never consulted by this check, so forging
+        it (or _metadata/_metadata_id) cannot skip verification before
+        a write. Refuses (never auto-fixes) on any mismatch.
+        """
+        titles = self._sheet_titles_from(metadata)
+        if sorted(titles, key=lambda t: str(t)) != sorted(TABLES):
             raise SchemaMismatchError(
                 f"expected exactly tabs {list(TABLES)}, found {titles}. "
                 "Refusing to auto-fix spreadsheet structure.")
         for tab in TABLES:
             values = self.transport.get_values(
-                locked_id, f"{tab}!A1:{last_column(tab)}1")
+                identity.spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
             validate_headers(tab, values[0] if values else [])
-        self._schema_checked_id = locked_id
+        self._schema_checked_id = identity.spreadsheet_id
+
+    def ensure_schema(self) -> None:
+        """Verify exactly the 4 canonical tabs with canonical headers.
+
+        Read-path check: may reuse the schema-checked cache. Writes do
+        NOT rely on this; _guard_write re-validates from fresh data.
+        Refuses (never auto-fixes) on any mismatch."""
+        identity = _locked_identity(self)
+        if self._schema_checked_id == identity.spreadsheet_id:
+            return
+        self._validate_schema_fresh(
+            identity, self._fetch_metadata_fresh(identity.spreadsheet_id))
 
     def _guard_write(self) -> _WriteIdentity:
         # P0: decide ONLY from the registry tuple locked at construction
@@ -459,17 +514,18 @@ class GoogleSheetsAdapter:
         # evidence fails closed before any transport call.
         identity = _locked_identity(self)
         _assert_no_tampering(self, identity)
-        # Schema mismatch refuses writes and is never auto-fixed, Master
-        # included. Metadata/title are fetched for the locked ID only.
-        self.ensure_schema()
-        metadata = self.metadata()
-        metadata_id = metadata.get("spreadsheetId")
-        if metadata_id is not None and metadata_id != identity.spreadsheet_id:
-            raise StoreError(
-                f"refusing to write: metadata describes spreadsheet "
-                f"{metadata_id!r}, locked spreadsheet_id is "
-                f"{identity.spreadsheet_id!r}")
-        actual_title = metadata.get("properties", {}).get("title", "")
+        # P0 metadata-cache forgery: title/schema decisions use ONLY
+        # metadata fetched fresh from the transport for the locked ID
+        # on this write, plus header rows re-read in
+        # _validate_schema_fresh. The _metadata/_metadata_id/
+        # _schema_checked_id caches are never consulted here, so
+        # forging them via the instance dict (or mutating a dict
+        # previously returned by metadata()) cannot make a Master
+        # sheet look like the test sheet or skip schema verification.
+        metadata = self._fetch_metadata_fresh(identity.spreadsheet_id)
+        properties = metadata.get("properties", {})
+        actual_title = properties.get("title", "") \
+            if isinstance(properties, dict) else ""
         if actual_title != identity.expected_title:
             raise StoreError(
                 f"refusing to write spreadsheet {identity.spreadsheet_id!r} "
@@ -477,6 +533,9 @@ class GoogleSheetsAdapter:
                 f"{identity.expected_title!r} (Master requires a new "
                 "adapter constructed with allow_master=True and "
                 f"expected_title={MASTER_SPREADSHEET_TITLE!r})")
+        # Schema mismatch refuses writes and is never auto-fixed,
+        # Master included; validated from the fresh metadata above.
+        self._validate_schema_fresh(identity, metadata)
         return identity
 
     # -- table reads (cached; invalidated by own writes) ----------------------
@@ -667,10 +726,19 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
         raise StoreError(
             "refusing header writes: registered identity is not the "
             "test v2 grant")
-    if adapter.title == title and sorted(adapter.sheet_titles()) == sorted(TABLES):
+    # Header writes are gated on metadata fetched fresh for the locked
+    # ID, never on any adapter cache.
+    fresh = adapter._fetch_metadata_fresh(_identity.spreadsheet_id)
+    fresh_properties = fresh.get("properties", {})
+    fresh_title = fresh_properties.get("title", "") \
+        if isinstance(fresh_properties, dict) else ""
+    if fresh_title == title and \
+            sorted(adapter._sheet_titles_from(fresh),
+                   key=lambda t: str(t)) == sorted(TABLES):
         # A v2 test spreadsheet interrupted during creation may have
         # canonical tabs with empty header rows: initialize those. Non-empty
-        # wrong headers are NOT touched -- ensure_schema below refuses them.
+        # wrong headers are NOT touched -- fresh schema check below
+        # refuses them.
         for tab in TABLES:
             values = transport.get_values(
                 _identity.spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
@@ -678,14 +746,15 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
                 transport.update_values(
                     _identity.spreadsheet_id,
                     f"{tab}!A1:{last_column(tab)}1", [HEADERS[tab]])
-    if adapter.title != title:
+    if fresh_title != title:
         raise SchemaMismatchError(
-            f"spreadsheet {_identity.spreadsheet_id} is titled {adapter.title!r}, "
+            f"spreadsheet {_identity.spreadsheet_id} is titled {fresh_title!r}, "
             f"expected {title!r}; refusing to use it as the test sheet")
-    adapter.ensure_schema()
+    adapter._validate_schema_fresh(
+        _identity, adapter._fetch_metadata_fresh(_identity.spreadsheet_id))
 
     info = {"spreadsheet_id": _identity.spreadsheet_id, "title": title,
-            "url": adapter.url, "created": created,
+            "url": fresh.get("spreadsheetUrl", ""), "created": created,
             "identity_source": identity_source,
             "schema_version": SCHEMA_VERSION}
     if config_path:
