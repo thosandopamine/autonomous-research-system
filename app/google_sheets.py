@@ -1,0 +1,390 @@
+"""Google Sheets Adapter (Phase 2) — same interface as FakeSheetsAdapter.
+
+Transport abstraction: the adapter talks to a SheetsTransport, never to a
+specific auth mechanism. In this Muse environment the transport shells out
+to `/opt/hatch/bin/hatch_gws_cli sheets ...`, which carries the user's OAuth
+connection. That connector does NOT exist in a standalone deployment: there,
+implement SheetsTransport with your own OAuth or service-account client.
+No credentials live in code or config either way.
+
+Guardrails:
+- An explicit spreadsheet_id is required.
+- Writes are refused unless the spreadsheet title is the Phase 2 test v2
+  title (ARS_PHASE2_INTEGRATION_TEST_V2) or allow_master=True is set
+  explicitly. The v1 test spreadsheet is never reused or repaired.
+  (default False). Automated tests therefore cannot write a Master sheet.
+- Schema mismatch (missing/extra tabs, wrong headers) raises
+  SchemaMismatchError; the adapter never auto-fixes spreadsheet structure.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+from pathlib import Path
+from typing import Protocol
+
+from .storage_contracts import (
+    TRANSPORT_TIMEOUT_SECONDS, DuplicateDedupeError, StoreError,
+)
+from .sheets_schema import (
+    HEADERS, LEGACY_TEST_SPREADSHEET_TITLE, SCHEMA_VERSION, TABLES,
+    TEST_SPREADSHEET_TITLE,
+    SchemaMismatchError, dict_to_row, last_column, row_to_dict,
+    validate_headers,
+)
+
+CLI_PATH = "/opt/hatch/bin/hatch_gws_cli"
+
+
+class SheetsTransport(Protocol):
+    """Minimal Sheets API surface the adapter needs.
+
+    A standalone deployment implements this with its own OAuth/service
+    account; this environment implements it via the Muse connector CLI.
+    """
+
+    def get_spreadsheet(self, spreadsheet_id: str) -> dict: ...
+    def get_values(self, spreadsheet_id: str, range_a1: str) -> list[list]: ...
+    def append_values(self, spreadsheet_id: str, range_a1: str,
+                      values: list[list]) -> dict: ...
+    def update_values(self, spreadsheet_id: str, range_a1: str,
+                      values: list[list]) -> dict: ...
+    def batch_update(self, spreadsheet_id: str, requests: list[dict]) -> dict: ...
+    def create_spreadsheet(self, body: dict) -> dict: ...
+    def find_spreadsheet_by_title(self, title: str) -> dict | None: ...
+
+
+class CliSheetsTransport:
+    """Transport via the Muse Google Workspace connector CLI (OAuth held by
+    the connector, never by this code)."""
+
+    def __init__(self, cli_path: str = CLI_PATH,
+                 timeout_seconds: float = TRANSPORT_TIMEOUT_SECONDS):
+        self.cli_path = cli_path
+        # P1.2: strictly inside the 300s writer lease (240s margin).
+        self.timeout_seconds = timeout_seconds
+
+    def _run(self, service: str, resource: str, method: str,
+             params: dict | None = None, body: dict | None = None) -> dict:
+        cmd = [self.cli_path, service, resource, *method.split()]
+        if params is not None:
+            cmd += ["--params", json.dumps(params)]
+        if body is not None:
+            cmd += ["--json", json.dumps(body, ensure_ascii=False)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout_seconds)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:500]
+            raise StoreError(f"sheets CLI {resource} {method} failed: {detail}")
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            raise StoreError(
+                f"sheets CLI {resource} {method} returned non-JSON output")
+
+    def get_spreadsheet(self, spreadsheet_id):
+        return self._run("sheets", "spreadsheets", "get",
+                         {"spreadsheetId": spreadsheet_id})
+
+    def get_values(self, spreadsheet_id, range_a1):
+        result = self._run("sheets", "spreadsheets", "values get", {
+            "spreadsheetId": spreadsheet_id, "range": range_a1,
+            "valueRenderOption": "UNFORMATTED_VALUE"})
+        return result.get("values", [])
+
+    def append_values(self, spreadsheet_id, range_a1, values):
+        return self._run("sheets", "spreadsheets", "values append", {
+            "spreadsheetId": spreadsheet_id, "range": range_a1,
+            "valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+            {"values": values})
+
+    def update_values(self, spreadsheet_id, range_a1, values):
+        return self._run("sheets", "spreadsheets", "values update", {
+            "spreadsheetId": spreadsheet_id, "range": range_a1,
+            "valueInputOption": "RAW"}, {"values": values})
+
+    def batch_update(self, spreadsheet_id, requests):
+        return self._run("sheets", "spreadsheets", "batchUpdate",
+                         {"spreadsheetId": spreadsheet_id},
+                         {"requests": requests})
+
+    def create_spreadsheet(self, body):
+        return self._run("sheets", "spreadsheets", "create", body=body)
+
+    def find_spreadsheet_by_title(self, title):
+        result = self._run("drive", "files", "list", {
+            "q": f"name = '{title}' and trashed=false",
+            "pageSize": 20,
+            "fields": "files(id,name,mimeType,webViewLink,modifiedTime)"})
+        for f in result.get("files", []):
+            if f.get("mimeType") == "application/vnd.google-apps.spreadsheet":
+                return f
+        return None
+
+
+class GoogleSheetsAdapter:
+    """ResearchStore-facing adapter with the FakeSheetsAdapter interface:
+    append_logs / find_log_by_dedupe / list_logs / get_snapshot /
+    list_snapshots / upsert_snapshot."""
+
+    def __init__(self, spreadsheet_id: str, transport: SheetsTransport | None = None,
+                 expected_title: str = TEST_SPREADSHEET_TITLE,
+                 allow_master: bool = False):
+        if not spreadsheet_id:
+            raise ValueError("explicit spreadsheet_id is required")
+        self.spreadsheet_id = spreadsheet_id
+        self.transport = transport or CliSheetsTransport()
+        self.expected_title = expected_title
+        self.allow_master = allow_master
+        self._metadata: dict | None = None
+        self._schema_checked = False
+        self._cache: dict[str, list[tuple[int, dict]]] = {}
+        self.schema_version = SCHEMA_VERSION
+        # Adapter config/metadata (no credentials, ever).
+        self.config = {"spreadsheet_id": spreadsheet_id,
+                       "expected_title": expected_title,
+                       "allow_master": allow_master,
+                       "schema_version": SCHEMA_VERSION}
+
+    # -- metadata / schema / guardrails --------------------------------------
+    @property
+    def title(self) -> str:
+        return self.metadata().get("properties", {}).get("title", "")
+
+    @property
+    def url(self) -> str:
+        return self.metadata().get("spreadsheetUrl", "")
+
+    def metadata(self, refresh: bool = False) -> dict:
+        if self._metadata is None or refresh:
+            self._metadata = self.transport.get_spreadsheet(self.spreadsheet_id)
+        return self._metadata
+
+    def sheet_titles(self) -> list[str]:
+        return [s["properties"]["title"]
+                for s in self.metadata().get("sheets", [])]
+
+    def health_check(self) -> dict:
+        return {"ok": True, "adapter": "google_sheets",
+                "title": self.title, "url": self.url,
+                "schema_version": self.schema_version,
+                "tabs": self.sheet_titles()}
+
+    def validate_schema(self) -> None:
+        self.ensure_schema()
+
+    def ensure_schema(self) -> None:
+        """Verify exactly the 4 canonical tabs with canonical headers.
+
+        Refuses (never auto-fixes) on any mismatch."""
+        if self._schema_checked:
+            return
+        titles = self.sheet_titles()
+        if sorted(titles) != sorted(TABLES):
+            raise SchemaMismatchError(
+                f"expected exactly tabs {list(TABLES)}, found {titles}. "
+                "Refusing to auto-fix spreadsheet structure.")
+        for tab in TABLES:
+            values = self.transport.get_values(
+                self.spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
+            validate_headers(tab, values[0] if values else [])
+        self._schema_checked = True
+
+    def _guard_write(self) -> None:
+        # Schema mismatch refuses writes and is never auto-fixed, Master
+        # included.
+        self.ensure_schema()
+        if self.allow_master:
+            return
+        if self.title != self.expected_title:
+            raise StoreError(
+                f"refusing to write spreadsheet titled {self.title!r}: "
+                f"expected test title {self.expected_title!r} "
+                "(set allow_master=True explicitly for a Master sheet)")
+
+    # -- table reads (cached; invalidated by own writes) ----------------------
+    def _read_table(self, tab: str) -> list[tuple[int, dict]]:
+        if tab not in self._cache:
+            self.ensure_schema()
+            values = self.transport.get_values(
+                self.spreadsheet_id, f"{tab}!A1:{last_column(tab)}")
+            rows = []
+            for index, raw in enumerate(values[1:], start=2):
+                if not any(str(c) != "" for c in raw):
+                    continue
+                rows.append((index, row_to_dict(tab, raw)))
+            self._cache[tab] = rows
+        return self._cache[tab]
+
+    def refresh(self) -> None:
+        """Drop caches and metadata so the next read hits Sheets again
+        (restart / external-change verification)."""
+        self._cache.clear()
+        self._metadata = None
+        self._schema_checked = False
+
+    # -- RESEARCH_LOG ----------------------------------------------------------
+    def append_logs(self, rows: list[dict]) -> list[str]:
+        # P0.4: duplicate dedupe_key inside the input batch is rejected
+        # before any guard/read/transport write call.
+        keys = [r["dedupe_key"] for r in rows]
+        internal_dupes = sorted({k for k in keys if keys.count(k) > 1})
+        if internal_dupes:
+            raise DuplicateDedupeError(internal_dupes)
+        self._guard_write()
+        existing = {r["dedupe_key"] for _, r in self._read_table("RESEARCH_LOG")}
+        dupes = [r["dedupe_key"] for r in rows if r["dedupe_key"] in existing]
+        if dupes:
+            raise DuplicateDedupeError(dupes)
+        values = [dict_to_row("RESEARCH_LOG", r) for r in rows]
+        self.transport.append_values(
+            self.spreadsheet_id, f"RESEARCH_LOG!A:{last_column('RESEARCH_LOG')}",
+            values)
+        self._cache.pop("RESEARCH_LOG", None)
+        return [r["dedupe_key"] for r in rows]
+
+    def find_log_by_dedupe(self, dedupe_key: str) -> dict | None:
+        for _, row in self._read_table("RESEARCH_LOG"):
+            if row["dedupe_key"] == dedupe_key:
+                return copy.deepcopy(row)
+        return None
+
+    def list_logs(self, entity_type: str | None = None,
+                  entity_id: str | None = None) -> list[dict]:
+        rows = [r for _, r in self._read_table("RESEARCH_LOG")]
+        if entity_type:
+            rows = [r for r in rows if r["entity_type"] == entity_type]
+        if entity_id:
+            rows = [r for r in rows if r["entity_id"] == entity_id]
+        return copy.deepcopy(
+            sorted(rows, key=lambda r: (r["entity_id"], int(r["seq"]))))
+
+    # -- Snapshots ---------------------------------------------------------------
+    def get_snapshot(self, tab: str, entity_id: str) -> dict | None:
+        for _, row in self._read_table(tab):
+            if row.get("id") == entity_id:
+                return copy.deepcopy(row)
+        return None
+
+    def list_snapshots(self, tab: str) -> list[dict]:
+        return copy.deepcopy([r for _, r in self._read_table(tab)])
+
+    def upsert_snapshot(self, tab: str, row: dict) -> None:
+        self._guard_write()
+        values = [dict_to_row(tab, row)]
+        # Locate the existing row by the raw id column only: strict decoding
+        # of a corrupt snapshot cell must not block rebuilding that snapshot
+        # from verified logs (P0.2/P1.3). Reads still decode strictly.
+        raw_values = self.transport.get_values(
+            self.spreadsheet_id, f"{tab}!A1:{last_column(tab)}")
+        for row_number, raw in enumerate(raw_values[1:], start=2):
+            if raw and str(raw[0]) == str(row["id"]):
+                self.transport.update_values(
+                    self.spreadsheet_id,
+                    f"{tab}!A{row_number}:{last_column(tab)}{row_number}", values)
+                self._cache.pop(tab, None)
+                return
+        self.transport.append_values(
+            self.spreadsheet_id, f"{tab}!A:{last_column(tab)}", values)
+        self._cache.pop(tab, None)
+
+
+def _create_test_spreadsheet(transport: SheetsTransport, title: str) -> dict:
+    body = {
+        "properties": {"title": title},
+        "sheets": [
+            {"properties": {"title": tab,
+                            "gridProperties": {"frozenRowCount": 1}}}
+            for tab in TABLES
+        ],
+    }
+    created = transport.create_spreadsheet(body)
+    spreadsheet_id = created["spreadsheetId"]
+    for tab in TABLES:
+        transport.update_values(
+            spreadsheet_id, f"{tab}!A1:{last_column(tab)}1", [HEADERS[tab]])
+    # Basic filters on the header row of each tab.
+    sheet_ids = {s["properties"]["title"]: s["properties"]["sheetId"]
+                 for s in created.get("sheets", [])}
+    requests = []
+    for tab in TABLES:
+        if tab in sheet_ids:
+            requests.append({"setBasicFilter": {"filter": {"range": {
+                "sheetId": sheet_ids[tab], "startRowIndex": 0,
+                "startColumnIndex": 0,
+                "endColumnIndex": len(HEADERS[tab])}}}})
+    if requests:
+        transport.batch_update(spreadsheet_id, requests)
+    return created
+
+
+def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
+                            config_path: str | Path | None = None,
+                            title: str = TEST_SPREADSHEET_TITLE) -> dict:
+    """Create or reuse the dedicated Phase 2 test spreadsheet V2 (P1.1).
+
+    Identity is ARS_PHASE2_INTEGRATION_TEST_V2 with its own config path.
+    The v1 spreadsheet/config is never reused or repaired: a saved config
+    naming any other title is ignored, and passing the legacy title is an
+    error. Reuse order for v2: v2 config, then Drive title search, then
+    create-new (the new spreadsheet ID is recorded explicitly in config
+    and in the returned info). An existing v2 spreadsheet with mismatched
+    structure is reported via SchemaMismatchError, never auto-fixed.
+    Returns {spreadsheet_id, title, url, created, identity_source}.
+    """
+    if title == LEGACY_TEST_SPREADSHEET_TITLE:
+        raise ValueError(
+            "legacy v1 test spreadsheet must never be reused or repaired; "
+            f"use {TEST_SPREADSHEET_TITLE}")
+    transport = transport or CliSheetsTransport()
+    config_path = Path(config_path) if config_path else None
+
+    spreadsheet_id = None
+    identity_source = None
+    if config_path and config_path.exists():
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        # Only a config explicitly recording the v2 title may be reused.
+        if saved.get("title") == title:
+            spreadsheet_id = saved.get("spreadsheet_id")
+            identity_source = "v2_config" if spreadsheet_id else None
+    if not spreadsheet_id:
+        found = transport.find_spreadsheet_by_title(title)
+        if found:
+            spreadsheet_id = found["id"]
+            identity_source = "drive_title_search_v2"
+
+    created = False
+    if not spreadsheet_id:
+        result = _create_test_spreadsheet(transport, title)
+        spreadsheet_id = result["spreadsheetId"]
+        created = True
+        identity_source = "created_new_v2"
+
+    adapter = GoogleSheetsAdapter(spreadsheet_id, transport=transport,
+                                  expected_title=title)
+    if adapter.title == title and sorted(adapter.sheet_titles()) == sorted(TABLES):
+        # A v2 test spreadsheet interrupted during creation may have
+        # canonical tabs with empty header rows: initialize those. Non-empty
+        # wrong headers are NOT touched -- ensure_schema below refuses them.
+        for tab in TABLES:
+            values = transport.get_values(
+                spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
+            if not values or not any(str(c) for c in values[0]):
+                transport.update_values(
+                    spreadsheet_id, f"{tab}!A1:{last_column(tab)}1",
+                    [HEADERS[tab]])
+    if adapter.title != title:
+        raise SchemaMismatchError(
+            f"spreadsheet {spreadsheet_id} is titled {adapter.title!r}, "
+            f"expected {title!r}; refusing to use it as the test sheet")
+    adapter.ensure_schema()
+
+    info = {"spreadsheet_id": spreadsheet_id, "title": title,
+            "url": adapter.url, "created": created,
+            "identity_source": identity_source,
+            "schema_version": SCHEMA_VERSION}
+    if config_path:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    return info

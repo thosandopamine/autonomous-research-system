@@ -1,0 +1,21 @@
+# Storage: "fake" (default, Phase 1 regression) or "google_sheets" (Phase 2).
+# Google Sheets writes refuse any spreadsheet not titled
+# ARS_PHASE2_INTEGRATION_TEST_V2 unless allow_master is explicitly true.
+# The v1 test spreadsheet is never reused or repaired.
+# Writer lease TTL 300s >> transport timeout 60s (240s safety margin);
+# fencing is SQLite-layer only -- Google Sheets does not enforce it,
+# so integration runs with no parallel writers.
+# No credentials in config: in the Muse environment auth is held by the
+# connector CLI transport; a standalone deployment must supply its own
+# OAuth/service-account transport with securely stored refresh tokens,
+# least-privilege scopes, and a revoke path. Tokens never go in Sheets,
+# SQLite, the write queue, or logs.
+storage = "fake"
+spreadsheet_id = ""          # explicit ID required for google_sheets
+allow_master = false
+transport_timeout_seconds = 60
+writer_lease_ttl_seconds = 300
+test_spreadsheet_title = "ARS_PHASE2_INTEGRATION_TEST_V2"
+test_spreadsheet_config = "runtime/phase2_test_spreadsheet_v2.json"
+schema_version = 2
+data_dir = "runtime"
