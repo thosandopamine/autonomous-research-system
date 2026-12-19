@@ -108,19 +108,19 @@ def test_schema_v3_database_migrates_to_v4(tmp_path):
     system.close_storage()
     conn = sqlite3.connect(db)  # simulate a pre-v4 database
     conn.execute("DROP TABLE owner_login_throttle")
-    conn.execute("DELETE FROM schema_migrations WHERE version=4")
+    conn.execute("DELETE FROM schema_migrations WHERE version IN (4,5)")
     conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES "
                  "(3, 'old-checksum', '2026-12-19')")
     conn.commit(); conn.close()
     migrated = ResearchSystem.from_data_dir(tmp_path / "data")
-    assert migrated.adapter.health_check()["schema_version"] == 4
+    assert migrated.adapter.health_check()["schema_version"] == 5
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT name FROM sqlite_master WHERE "
                         "name='owner_login_throttle'").fetchone()
     conn.close()
     # Pre-migration backup was taken before upgrading.
     assert list((tmp_path / "data" / "backups").glob(
-        "pre-migration-v3-to-v4-*.sqlite3"))
+        "pre-migration-v3-to-v5-*.sqlite3"))
 
 
 # -- P2: login rate limit / lockout ---------------------------------------

@@ -20,6 +20,39 @@ WIN_WEIGHTS = {"commercial_performance": 30, "rating_reviews": 20,
                "episode_fit": 25, "commission_potential": 15,
                "data_reliability": 10}
 AUTO_MODES = ("AUTO_APPROVE", "AUTO_EXECUTE", "MANUAL_REVIEW")
+# Viewer-pain analysis: every Episode carries ONE main pain, the viewer's
+# desire, and the resolution angle. A winning product must match that
+# pain (pain_fit >= threshold) or it can never be auto-eligible.
+PAIN_FIELDS = ("main_pain", "viewer_desire", "resolution_angle")
+PAIN_FIT_THRESHOLD = 70
+
+
+def normalize_audience_pain(raw: dict | None,
+                            data_origin: str = "mock") -> dict:
+    """Normalize viewer-pain analysis without inventing fields.
+
+    Missing pain/desire/angle stay None (UI shows "— thiếu") and are
+    listed in missing_fields; mock pain is UNVERIFIED, never VERIFIED.
+    """
+    raw = raw or {}
+    origin = raw.get("data_origin", data_origin)
+    out = {f: (raw.get(f) or None) for f in PAIN_FIELDS}
+    missing = [f for f in PAIN_FIELDS if out[f] is None]
+    out.update({
+        "missing_fields": missing,
+        "pain_status": INSUFFICIENT if missing else "COMPLETE",
+        "pain_evidence_status": (
+            "UNVERIFIED" if origin == "mock"
+            else raw.get("pain_evidence_status", INSUFFICIENT)),
+        "data_origin": origin,
+    })
+    return out
+
+
+def pain_match_status(pain_fit) -> str:
+    if pain_fit is None:
+        return INSUFFICIENT
+    return "MATCH" if float(pain_fit) >= PAIN_FIT_THRESHOLD else "MISMATCH"
 
 _CULTURAL = ("tết", "tet", "trung thu", "noel", "giáng sinh", "lễ hội",
              "phong tục", "văn hóa", "truyền thống", "rằm", "giỗ tổ")
@@ -46,9 +79,16 @@ def normalize_keyword(keyword: str) -> str:
 def classify_trend(keyword: str) -> dict:
     """Filter non-commercial noise; cultural events (Tết...) exempt."""
     kw = normalize_keyword(keyword)
+    # Hard block gambling/betting BEFORE any cultural exception:
+    # "Tết cá cược" / "xổ số Tết" must never slip through as cultural.
+    if any(w in kw for w in _BLOCK["gambling"]):
+        return {"keep": False, "filter_reason": "excluded:gambling_hard_block",
+                "commercial_relevance": 0}
     cultural = any(c in kw for c in _CULTURAL)
     if not cultural:
         for reason, words in _BLOCK.items():
+            if reason == "gambling":
+                continue
             if any(w in kw for w in words):
                 return {"keep": False, "filter_reason": f"excluded:{reason}",
                         "commercial_relevance": 0}
@@ -74,9 +114,14 @@ def parse_trends_rss(xml_text: str) -> list[dict]:
     return items
 
 
+MAX_TRENDS = 3
+
+
 def fetch_trends(opener=None, limit: int = 3) -> dict:
-    """At most `limit` filtered trends; fewer is fine, never padded.
-    Provenance (URL/hash/time) internal only, not for main tables."""
+    """Hard-capped at MAX_TRENDS=3 filtered trends regardless of the
+    requested limit; fewer is fine, never padded. Provenance
+    (URL/hash/time) internal only, not for main tables."""
+    limit = max(0, min(int(limit), MAX_TRENDS))
     try:
         if opener is None:
             req = urllib.request.Request(
@@ -151,7 +196,7 @@ def product_metrics(raw: dict) -> dict:
     """Normalize affiliate product data without inventing fields."""
     price, rate = raw.get("price"), raw.get("commission_rate")
     fields = ["price", "commission_rate", "purchase_count", "rating",
-              "review_count", "shop", "episode_fit"]
+              "review_count", "shop", "episode_fit", "pain_fit"]
     present = [f for f in fields if raw.get(f) is not None]
     return {
         "name": raw.get("name", ""), "image": raw.get("image"),
@@ -163,19 +208,35 @@ def product_metrics(raw: dict) -> dict:
         "purchase_count": raw.get("purchase_count"),
         "rating": raw.get("rating"), "review_count": raw.get("review_count"),
         "shop": raw.get("shop"), "episode_fit": raw.get("episode_fit"),
+        # Winning product must match the Episode's main viewer pain.
+        "pain_fit": raw.get("pain_fit"),
+        "addressed_pain": raw.get("addressed_pain"),
+        "pain_match_status": pain_match_status(raw.get("pain_fit")),
+        "pain_match_reason": raw.get("pain_match_reason"),
         "data_completeness": round(100 * len(present) / len(fields)),
         "missing_fields": [f for f in fields if f not in present],
-        "evidence_status": raw.get("evidence_status", INSUFFICIENT),
+        # Mock data can never claim VERIFIED evidence.
+        "evidence_status": ("UNVERIFIED" if raw.get("data_origin", "mock") == "mock"
+                            else raw.get("evidence_status", INSUFFICIENT)),
         "data_origin": raw.get("data_origin", "mock"),
     }
 
 
 def score_product(metrics: dict) -> dict:
+    if metrics.get("data_origin") == "mock":
+        # Mock Win Score is always INCOMPLETE and never auto-eligible,
+        # however complete the invented numbers look.
+        scored = compute_win_score({})
+        scored["missing_components"] = list(WIN_WEIGHTS)
+        scored["mock_guard"] = "mock_data_never_auto_eligible"
+        scored["pain_match_status"] = pain_match_status(
+            metrics.get("pain_fit"))
+        return scored
     def scaled(value, cap):
         return None if value is None else min(100.0, 100 * value / cap)
     rating = metrics.get("rating")
     reviews = metrics.get("review_count")
-    return compute_win_score({
+    scored = compute_win_score({
         "commercial_performance": scaled(metrics.get("purchase_count"), 10000),
         "rating_reviews": (None if rating is None or reviews is None
                            else rating / 5 * 70 + scaled(reviews, 1000) * .3),
@@ -185,6 +246,21 @@ def score_product(metrics: dict) -> dict:
                              if metrics["evidence_status"] == "VERIFIED"
                              else None),
     })
+    # Pain gate: no pain_fit data, or product does not solve the
+    # Episode's main viewer pain -> never a winning/auto product.
+    status = pain_match_status(metrics.get("pain_fit"))
+    scored["pain_match_status"] = status
+    if status != "MATCH":
+        scored["win_score"] = None
+        scored["win_score_status"] = "INCOMPLETE"
+        scored["auto_filter_eligible"] = False
+        if "pain_fit" not in scored["missing_components"]:
+            scored["missing_components"] = [
+                *scored["missing_components"], "pain_fit"]
+        scored["pain_guard"] = (
+            "pain_fit_missing" if status == INSUFFICIENT
+            else "pain_mismatch_below_threshold")
+    return scored
 
 
 # -- Mock proposals (labelled MOCK; fact/idea/claim separated) --------------
@@ -196,6 +272,11 @@ def propose_series(keyword: str) -> list[dict]:
                f"{keyword} nhà mình"])
     return [{
         "title": t, "target_audience": "[MOCK] khán giả quan tâm văn hóa/đời sống",
+        # Series-level viewer pain; each Episode narrows it to one pain.
+        "audience_pain": normalize_audience_pain({
+            "main_pain": "[MOCK] không biết bắt đầu chuẩn bị từ đâu, sợ thiếu sót",
+            "viewer_desire": "[MOCK] có lộ trình rõ ràng, làm đúng mà không tốn kém",
+            "resolution_angle": "[MOCK] chia nhỏ theo từng tập, mỗi tập giải quyết một nỗi đau"}),
         "editorial_angle": "[MOCK] kể chuyện gần gũi, thông tin hữu ích",
         "editorial_score_components": {"culture": 80, "storytelling": 75,
                                        "information": 70},
@@ -207,15 +288,44 @@ def propose_series(keyword: str) -> list[dict]:
         "data_origin": "mock"} for t in titles]
 
 
+_EPISODE_PAIN = [
+    ("sợ làm sai phong tục, bị người lớn nhắc",
+     "hiểu đúng ý nghĩa và cách làm gọn nhẹ",
+     "giải thích nguồn gốc + checklist làm đúng"),
+    ("không biết tổ chức hoạt động sao cho cả nhà cùng vui",
+     "có lịch trình đơn giản, ai cũng tham gia được",
+     "gợi ý hoạt động theo độ tuổi/ngân sách"),
+    ("xa nhà, nhớ không khí sum họp",
+     "cảm thấy gần gũi, có cách kết nối từ xa",
+     "câu chuyện thật + cách tạo khoảnh khắc chung"),
+    ("nấu món truyền thống hay hỏng, tốn thời gian",
+     "nấu ngon lần đầu, nguyên liệu dễ kiếm",
+     "công thức rút gọn, lỗi thường gặp và cách cứu"),
+    ("chuẩn bị/trang trí tốn kém mà vẫn rối",
+     "nhà đẹp gọn với ngân sách rõ ràng",
+     "phân bổ ngân sách + món ưu tiên đáng mua"),
+]
+
+
 def propose_episodes(series_title: str) -> list[dict]:
     topics = ["Phong tục nổi bật", "Hoạt động ngày lễ",
               "Câu chuyện gia đình", "Món ngon truyền thống",
               "Chuẩn bị và trang trí"]
-    return [{"episode_no": i + 1, "title": f"{series_title} — {topic}",
-             "topic": topic, "editorial_score": 70 + i,
-             "cultural_claims": [{"claim": f"[MOCK] {topic}",
-                                  "verification_status": "UNVERIFIED"}],
-             "data_origin": "mock"} for i, topic in enumerate(topics)]
+    out = []
+    for i, topic in enumerate(topics):
+        pain, desire, angle = _EPISODE_PAIN[i]
+        out.append({
+            "episode_no": i + 1, "title": f"{series_title} — {topic}",
+            "topic": topic, "editorial_score": 70 + i,
+            # ONE main viewer pain per episode (mock, unverified).
+            "audience_pain": normalize_audience_pain({
+                "main_pain": f"[MOCK] {pain}",
+                "viewer_desire": f"[MOCK] {desire}",
+                "resolution_angle": f"[MOCK] {angle}"}),
+            "cultural_claims": [{"claim": f"[MOCK] {topic}",
+                                 "verification_status": "UNVERIFIED"}],
+            "data_origin": "mock"})
+    return out
 
 
 def propose_character(series_title: str) -> dict:
@@ -225,13 +335,26 @@ def propose_character(series_title: str) -> dict:
             "visual_notes": "[MOCK] vịt vàng pastel", "data_origin": "mock"}
 
 
-def propose_products(episode_title: str) -> list[dict]:
-    """Mock candidates; missing metrics stay missing (no fabrication)."""
+def propose_products(episode_title: str,
+                     episode: dict | None = None) -> list[dict]:
+    """Mock candidates; missing metrics stay missing (no fabrication).
+
+    A winning product must match the Episode's main viewer pain:
+    candidates carry pain_fit/addressed_pain, and without pain data
+    pain_fit stays missing (never invented)."""
+    pain = normalize_audience_pain(
+        (episode or {}).get("audience_pain"),
+        data_origin=(episode or {}).get("data_origin", "mock"))
+    has_pain = pain["main_pain"] is not None
     raws = [
         {"name": f"[MOCK] Sản phẩm gắn {episode_title}", "price": 199000,
          "commission_rate": 12, "purchase_count": 5200, "rating": 4.8,
          "review_count": 860, "shop": "[MOCK] Shop A", "episode_fit": 85,
-         "evidence_status": "VERIFIED"},
+         "pain_fit": 85 if has_pain else None,
+         "addressed_pain": pain["main_pain"],
+         "pain_match_reason": ("[MOCK] giải quyết trực tiếp nỗi đau tập"
+                               if has_pain else None),
+         "evidence_status": "UNVERIFIED"},
         {"name": "[MOCK] Sản phẩm thiếu dữ liệu", "price": 99000,
          "commission_rate": 20, "episode_fit": 70},
     ]
@@ -252,11 +375,27 @@ def build_content_package(series: dict, episode: dict,
                         ("product", product)):
         if item is not None and item.get("approval_status") != "approved":
             raise ValueError(f"content requires approved {label}")
+    pain = normalize_audience_pain(
+        episode.get("audience_pain"),
+        data_origin=episode.get("data_origin", "mock"))
     return {
         "series_title": series.get("title"), "episode_title": episode.get("title"),
         "product_name": product.get("name") if product else None,
-        "outline": ["Hook 3 giây", "Câu chuyện chính",
-                    "Sản phẩm (nếu có) giữa nội dung", "Kết + CTA"],
+        # Content is built around the Episode's viewer pain; missing
+        # pain data stays missing instead of being invented.
+        "audience_pain": pain,
+        "main_pain": pain["main_pain"],
+        "viewer_desire": pain["viewer_desire"],
+        "resolution_angle": pain["resolution_angle"],
+        "pain_evidence_status": pain["pain_evidence_status"],
+        "product_pain_fit": product.get("pain_fit") if product else None,
+        "product_pain_match_status": (
+            product.get("pain_match_status") if product else None),
+        "outline": ["Hook 3 giây chạm nỗi đau người xem",
+                    "Mong muốn người xem + câu chuyện chính",
+                    "Góc giải quyết nỗi đau",
+                    "Sản phẩm khớp nỗi đau (nếu có) giữa nội dung",
+                    "Kết + CTA"],
         "hook": f"[MOCK] Bạn có biết về {episode.get('title')}?",
         "caption": f"[MOCK] {episode.get('title')} #capcap",
         "hashtags": ["#capcap", "#affiliate"],
@@ -270,9 +409,20 @@ def sheet_rows(rows: list[dict], *, sort_by: str = "", descending=True,
     """Sheet-like filter/sort for the 7 tables."""
     out = list(rows)
     for field, minimum in (filters or {}).items():
-        out = [r for r in out if isinstance(r.get(field), (int, float))
-               and r[field] >= minimum]
+        if field == "q":
+            needle = normalize_keyword(str(minimum))
+            out = [r for r in out if needle in normalize_keyword(
+                " ".join(str(v) for v in r.values() if v is not None))]
+        elif isinstance(minimum, str):
+            out = [r for r in out if str(r.get(field)) == minimum]
+        else:
+            out = [r for r in out if isinstance(r.get(field), (int, float))
+                   and not isinstance(r.get(field), bool)
+                   and r[field] >= minimum]
     if sort_by:
         out.sort(key=lambda r: (r.get(sort_by) is not None,
-                                r.get(sort_by) or 0), reverse=descending)
+                                r.get(sort_by) if isinstance(
+                                    r.get(sort_by), (int, float)) else 0,
+                                str(r.get(sort_by) or "")),
+                 reverse=descending)
     return out

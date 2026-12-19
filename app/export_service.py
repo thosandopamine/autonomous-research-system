@@ -181,8 +181,10 @@ class ExportService:
     # credentials, live sessions and automation grants. The recipient
     # sets up a NEW owner; old sessions/grants are revoked by removal.
     SENSITIVE_TABLES = ("owner_credentials", "owner_sessions",
-                        "automation_authorizations", "owner_login_throttle")
-    _BUNDLE_EXCLUDE = ("automation_authorizations", "connection_settings")
+                        "automation_authorizations", "owner_login_throttle",
+                        "provider_sessions")
+    _BUNDLE_EXCLUDE = ("automation_authorizations", "connection_settings",
+                       "provider_sessions")
 
     def _sanitized_db_snapshot(self) -> bytes:
         import tempfile

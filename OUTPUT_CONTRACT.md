@@ -16,6 +16,13 @@ Research proposals là **MOCK** (ghi rõ) trừ Google Trends RSS công khai.
    văn hóa; tách Research Fact / Creative Idea / Cultural Claim
    (claim văn hóa `UNVERIFIED` tới khi kiểm chứng).
 4. **Episodes:** số tập + nội dung từng tập; editorial tách commercial.
+   **Phân tích nỗi đau người xem:** Series có nỗi đau tổng; mỗi tập một
+   nỗi đau chính (`main_pain`) + mong muốn người xem (`viewer_desire`) +
+   góc giải quyết (`resolution_angle`), hiện trong bảng Episodes/Content.
+   Mock ghi rõ `[MOCK]`/`UNVERIFIED`; thiếu dữ liệu nỗi đau ghi thiếu
+   (`INSUFFICIENT_DATA`), không bịa. Sản phẩm win phải khớp nỗi đau tập:
+   `pain_fit ≥ 70` (`MATCH`) mới đủ điều kiện Win Score/auto; thiếu
+   `pain_fit` hoặc `MISMATCH` → Win Score `INCOMPLETE`, không tự qua lọc.
 5. **Characters:** hồ sơ nhân vật/mascot xuyên suốt series.
 6. **Sản phẩm win:** Data Completeness + Evidence Status; giá kèm đơn vị;
    commission dự kiến = giá × rate (không phải tiền đã nhận);
@@ -46,7 +53,22 @@ Commission ≥8%, Completeness ≥80%, Episode fit ≥70%, Evidence=VERIFIED.
 
 ## Connection Center — đăng nhập Muse trong app
 
-Nút đăng nhập Muse/Claude mở trang chính thức ngay trong app; app không
-thu/lưu mật khẩu. Phiên lưu bền vững trong kho app (tham chiếu vault),
-đăng nhập một lần, chỉ hỏi lại khi xóa cache/đăng xuất/phiên bị thu hồi.
-Người được share app thao tác y như chủ app với tài khoản của họ.
+Giới hạn thật (Nong P0): Muse/Claude chưa cấp OAuth/OIDC công khai để
+app local quản lý phiên web. Đường chính thức của Claude là API key;
+đăng nhập trình duyệt thuộc về trình duyệt. App KHÔNG giả lập CONNECTED
+từ checkbox tự đánh dấu. Nút đăng nhập mở trang chính thức; app không
+thu/lưu mật khẩu. Token lấy từ luồng chính thức được lưu mã hóa trong
+vault nội bộ (`provider_sessions`, khóa 0600 riêng, không plaintext,
+không vào bundle/export/log), tách theo người dùng + provider, có
+refresh/revoke/logout; hết hạn mà không có refresher chính thức →
+`REAUTH_REQUIRED`. Đăng nhập một lần, chỉ hỏi lại khi xóa dữ liệu
+app/đăng xuất/phiên bị thu hồi. Người được share app thao tác y như
+chủ app với tài khoản của họ.
+
+## Mock guard (Nong P0)
+
+Sản phẩm mock luôn `MOCK`/`UNVERIFIED`, Win Score mock luôn `INCOMPLETE`
+và không auto-eligible. Policy Engine chặn `data_origin=mock` cho cả
+auto-approve lẫn auto-execute; mock chỉ duyệt tay. Trend tối đa 3 cứng
+kể cả khi xin limit lớn hơn; gambling/cá cược chặn cứng trước ngoại lệ
+văn hóa Tết. Provenance RSS lưu bền vững ở `trend_evidence` (nội bộ).

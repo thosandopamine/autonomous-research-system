@@ -325,6 +325,18 @@ class PolicyEngine:
             raise KeyError(f"{entity_type.value} {entity_id} not found")
         evidence_ids = system.store.verified_evidence_log_ids(
             entity_type, entity_id)
+        # Mock guard (P0): any mock-origin research/product data blocks
+        # BOTH auto-approve and auto-execute, whatever the rules say.
+        entity_logs = system.store.list_logs(entity_type, entity_id)
+        _mock_record_types = {"claude_research_result", "flow_plan",
+                              "keyword_proposals", "product_candidate",
+                              "content_package"}
+        mock_data = (
+            snapshot.get("data_origin") == "mock"
+            or any(r.get("data_origin") == "mock"
+                   and r.get("record_type") in _mock_record_types
+                   for r in entity_logs))
+        mock_reason = "mock_data_blocked:manual_review_only" if mock_data else ""
         outcomes = []
         for policy in self.list_policies(entity_type.value):
             evaluation = self.evaluate(policy, snapshot)
@@ -332,7 +344,8 @@ class PolicyEngine:
             auth, auth_problem = self._valid_authorization(policy)
             scopes = set(auth["scopes"]) if auth else set()
             base_blocked = (
-                not policy["enabled"] or policy["mode"] != "live"
+                mock_data
+                or not policy["enabled"] or policy["mode"] != "live"
                 or auth is None or self.kill_switch_on(entity_type.value)
                 or snapshot.get("data_quality") == "insufficient_data"
                 # INCOMPLETE win score / insufficient evidence: fail closed
@@ -367,6 +380,8 @@ class PolicyEngine:
                               f"approval={snapshot.get('approval_status')})")
             elif auth_problem:
                 reason = auth_problem
+            elif mock_reason and evaluation["outcome"] == "PASS":
+                reason = mock_reason
             elif evaluation["outcome"] == "PASS":
                 reason = "shadow/disabled/kill-switch: manual review"
             self._record_evaluation(policy, entity_type, entity_id, snapshot,

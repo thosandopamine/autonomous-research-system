@@ -292,10 +292,11 @@ class ResearchSystem:
         return result
 
     def continue_after_series_approval(self, series_id: str) -> dict:
-        """After the USER approves a Series, auto-develop Episode and Product
-        candidates, link them via the repository, and run their workflows to
-        waiting_approval. Idempotent: re-approval/retry reuses the existing
-        auto candidates instead of duplicating them. Approves nothing."""
+        """After the USER approves a Series, develop the FULL episode
+        plan as real Episode entities (idempotent by title), product
+        candidates as real Product entities linked to their episode
+        (approvable via DECISION), and run workflows to
+        waiting_approval. Approves nothing."""
         series = self.store.get_snapshot(EntityType.SERIES, series_id)
         if not series:
             raise KeyError(f"series {series_id} not found")
@@ -303,51 +304,115 @@ class ResearchSystem:
             raise WorkflowBlocked(
                 "continue_after_series_approval requires a user-approved Series")
         title = series["title"]
-        episode_title = f"{title} — Episode ứng viên 1"
-        episode = next(
-            (e for e in self.store.list_snapshots(EntityType.EPISODE)
-             if e.get("series_id") == series_id and e.get("title") == episode_title),
-            None)
-        episode_id = episode["id"] if episode else self.create_episode(
-            series_id, episode_title,
-            idea=f"Tự động phát triển từ Series đã duyệt: {title}")
-        product_title = f"Sản phẩm ứng viên cho {title}"
-        linked_ids = {l.product_id
-                      for l in self.links.list_products_for_episode(episode_id)}
-        product = next(
-            (p for p in self.store.list_snapshots(EntityType.PRODUCT)
-             if p.get("title") == product_title and p["id"] in linked_ids),
-            None)
-        product_id = product["id"] if product else self.create_product(
-            product_title, idea=f"Tự động đề xuất tích hợp vào {episode_title}")
-        self.links.link(episode_id, product_id)  # idempotent candidate link
-        # Káo flow enrichment (mock): episode plan, character profile,
-        # winning-product sheet rows with Win Score/completeness.
+        plan = flow_mod.propose_episodes(title)
+        episodes = []
+        for item in plan:
+            existing = next(
+                (e for e in self.store.list_snapshots(EntityType.EPISODE)
+                 if e.get("series_id") == series_id
+                 and e.get("title") == item["title"]), None)
+            episode_id = existing["id"] if existing else self.create_episode(
+                series_id, item["title"],
+                idea=f"[MOCK] Tập {item['episode_no']}: {item['topic']}")
+            episodes.append(episode_id)
+        # Product candidates: real Product entities (mock data, guarded)
+        # linked to episode 1, each with its metrics in a candidate log
+        # so the Product Sheet can show + approve them via DECISION.
+        first_episode_id = episodes[0]
+        candidates = flow_mod.propose_products(plan[0]["title"],
+                                               episode=plan[0])
+        product_ids = []
+        for cand in candidates:
+            existing = next(
+                (pr for pr in self.store.list_snapshots(EntityType.PRODUCT)
+                 if pr.get("title") == cand["name"]), None)
+            product_id = existing["id"] if existing else self.create_product(
+                cand["name"], idea="[MOCK] ứng viên sản phẩm win")
+            self.links.link(first_episode_id, product_id)
+            already = any(r.get("record_type") == "product_candidate"
+                          for r in self.store.list_logs(
+                              EntityType.PRODUCT, product_id))
+            if not already:
+                self.store.commit_log_and_snapshot(ResearchLog(
+                    entity_type=EntityType.PRODUCT, entity_id=product_id,
+                    data_layer=DataLayer.ANALYSIS,
+                    record_type="product_candidate",
+                    payload={"candidate": {**cand, "product_id": product_id,
+                                           "episode_id": first_episode_id},
+                             "data_origin": "mock", "snapshot": {}},
+                    dedupe_key=f"product-candidate:{product_id}",
+                    module="flow", source="mock"))
+            product_ids.append(product_id)
         already = any(r.get("record_type") == "flow_plan"
                       for r in self.store.list_logs(
                           EntityType.SERIES, series_id))
-        flow_log = None if already else ResearchLog(
-            entity_type=EntityType.SERIES, entity_id=series_id,
-            data_layer=DataLayer.ANALYSIS, record_type="flow_plan",
-            payload={"episode_plan": flow_mod.propose_episodes(title),
-                     "character": flow_mod.propose_character(title),
-                     "product_candidates": flow_mod.propose_products(
-                         episode_title),
-                     "data_origin": "mock", "snapshot": {}},
-            dedupe_key=f"flow-plan:{series_id}:{episode_id}:{product_id}",
-            module="flow", source="mock")
-        if flow_log is not None:
-            self.store.commit_log_and_snapshot(flow_log)
-        for entity_type, entity_id in ((EntityType.EPISODE, episode_id),
-                                       (EntityType.PRODUCT, product_id)):
+        if not already:
+            self.store.commit_log_and_snapshot(ResearchLog(
+                entity_type=EntityType.SERIES, entity_id=series_id,
+                data_layer=DataLayer.ANALYSIS, record_type="flow_plan",
+                payload={"episode_plan": plan,
+                         "episode_ids": episodes,
+                         "character": flow_mod.propose_character(title),
+                         "product_candidates": [
+                             {**c, "product_id": pid,
+                              "episode_id": first_episode_id}
+                             for c, pid in zip(candidates, product_ids)],
+                         "data_origin": "mock", "snapshot": {}},
+                dedupe_key=f"flow-plan:{series_id}",
+                module="flow", source="mock"))
+        for entity_type, entity_id in (
+                [(EntityType.EPISODE, e) for e in episodes]
+                + [(EntityType.PRODUCT, p) for p in product_ids]):
             snap = self.store.get_snapshot(entity_type, entity_id)
             if snap.get("workflow_status") in ("queued", "failed"):
                 self.run_workflow(entity_type, entity_id)
         return {
             "series": self.store.get_snapshot(EntityType.SERIES, series_id),
-            "episode": self.store.get_snapshot(EntityType.EPISODE, episode_id),
-            "product": self.store.get_snapshot(EntityType.PRODUCT, product_id),
+            "episode": self.store.get_snapshot(
+                EntityType.EPISODE, first_episode_id),
+            "episodes": [self.store.get_snapshot(EntityType.EPISODE, e)
+                         for e in episodes],
+            "product": self.store.get_snapshot(
+                EntityType.PRODUCT, product_ids[0]),
+            "products": [self.store.get_snapshot(EntityType.PRODUCT, p)
+                         for p in product_ids],
         }
+
+    def record_trend_evidence(self, result: dict) -> str:
+        """Persist RSS provenance/evidence durably (internal only;
+        main tables never show source links)."""
+        import json as _json
+        import sqlite3 as _sqlite3
+        provenance = result.get("_provenance") or {}
+        evidence_id = new_id("tev")
+        conn = _sqlite3.connect(self.adapter.db_path)
+        try:
+            conn.execute(
+                """INSERT OR IGNORE INTO trend_evidence (evidence_id,
+                   source_id, source_url, content_hash, fetched_at, status,
+                   trends_json, provenance_json) VALUES (?,?,?,?,?,?,?,?)""",
+                (evidence_id, provenance.get("source_id", "google_trends_rss"),
+                 provenance.get("source_url", ""),
+                 provenance.get("content_hash", ""),
+                 result.get("fetched_at", now_iso()),
+                 result.get("status", ""),
+                 _json.dumps(result.get("trends", []), ensure_ascii=False),
+                 _json.dumps(provenance, ensure_ascii=False)))
+            conn.commit()
+            row = conn.execute(
+                "SELECT evidence_id FROM trend_evidence WHERE source_id=? "
+                "AND content_hash=? AND fetched_at=?",
+                (provenance.get("source_id", "google_trends_rss"),
+                 provenance.get("content_hash", ""),
+                 result.get("fetched_at", ""))).fetchone()
+            return row[0] if row else evidence_id
+        finally:
+            conn.close()
+
+    def fetch_and_record_trends(self, opener=None) -> dict:
+        result = flow_mod.fetch_trends(opener=opener)
+        result["evidence_id"] = self.record_trend_evidence(result)
+        return result
 
     def build_content(self, series_id: str, episode_id: str,
                       product_id: str | None = None) -> dict:
@@ -358,9 +423,24 @@ class ResearchSystem:
                    if product_id else None)
         if not series or not episode or (product_id and not product):
             raise KeyError("series/episode/product not found")
+        # Viewer pain lives in the flow_plan log (mock proposals);
+        # merge it so Content shows pain/desire/resolution angle.
+        import json as _json
+        plan_item, candidate = {}, {}
+        for row in self.store.list_logs():
+            payload = row.get("payload") or _json.loads(
+                row.get("payload_json") or "{}")
+            if row.get("record_type") == "flow_plan":
+                for item in payload.get("episode_plan", []):
+                    if item.get("title") == episode.get("title"):
+                        plan_item = item
+                for cand in payload.get("product_candidates", []):
+                    if product_id and cand.get("product_id") == product_id:
+                        candidate = cand
         package = flow_mod.build_content_package(
-            series, episode,
-            {**product, "name": product.get("title")} if product else None)
+            series, {**episode, **plan_item},
+            {**product, **candidate, "name": product.get("title")}
+            if product else None)
         log = ResearchLog(
             entity_type=EntityType.EPISODE, entity_id=episode_id,
             data_layer=DataLayer.ANALYSIS, record_type="content_package",

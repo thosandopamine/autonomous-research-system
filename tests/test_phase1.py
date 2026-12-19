@@ -354,13 +354,14 @@ def test_keyword_intake_auto_develops_after_series_approval(system):
     assert episode["approval_status"] == "pending"
     assert product["approval_status"] == "pending"
     links = system.links.list_products_for_episode(episode["id"])
-    assert [l.product_id for l in links] == [product["id"]]
+    assert product["id"] in [l.product_id for l in links]
+    assert len(links) == 2  # full candidate set
     # Idempotent: re-running the continuation creates no duplicates.
     out2 = system.continue_after_series_approval(sid)
     assert out2["episode"]["id"] == episode["id"]
     assert out2["product"]["id"] == product["id"]
-    assert len(system.store.list_snapshots(EntityType.EPISODE)) == 1
-    assert len(system.store.list_snapshots(EntityType.PRODUCT)) == 1
+    assert len(system.store.list_snapshots(EntityType.EPISODE)) == 5  # full plan
+    assert len(system.store.list_snapshots(EntityType.PRODUCT)) == 2
 
 
 def test_keyword_intake_rejects_empty_and_unapproved_continuation(system):

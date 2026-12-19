@@ -189,7 +189,7 @@ def test_bundle_sanitized_portable_and_import(system, tmp_path):
     manifest = json.loads(zf.read("manifest.json"))
     assert set(manifest["sanitized_tables"]) == {
         "owner_credentials", "owner_sessions", "automation_authorizations",
-        "owner_login_throttle"}
+        "owner_login_throttle", "provider_sessions"}
     assert {f["path"] for f in manifest["files"]} == names - {"manifest.json"}
     # No credentials/sessions/grants anywhere in exports either.
     exported = json.loads(zf.read("exports/ars-export.json"))

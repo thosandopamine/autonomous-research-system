@@ -73,7 +73,7 @@ def test_decision_recovery_and_episode_product_links(system):
     developed = system.continue_after_series_approval(series["id"])
     ep, prod = developed["episode"], developed["product"]
     assert prod["id"] in ep["product_ids"]
-    assert system.adapter.counts()["episode_products"] == 1
+    assert system.adapter.counts()["episode_products"] == 2  # 2 candidates
     decisions = system.adapter.list_decisions("series", series["id"])
     assert decisions[0]["actor_type"] == "human"
     restarted = ResearchSystem.from_data_dir(system.data_dir)
@@ -104,7 +104,7 @@ def test_exports_csv_excel_json_report(system):
     system.start_from_keyword("=SUM(A1:A2) Tết")
     svc = ExportService(system.adapter.db_path)
     payload = json.loads(svc.export_json())
-    assert payload["schema_version"] == 4
+    assert payload["schema_version"] == 5
     assert payload["tables"]["series"][0]["title"].startswith("=")
     assert payload["tables"]["research_log"][0]["payload"]
     zf = zipfile.ZipFile(io.BytesIO(svc.export_csv_zip()))
@@ -130,13 +130,10 @@ def test_automation_shadow_then_live_auto_approve(system):
     assert result["snapshot"]["approval_status"] == "pending"  # shadow: no act
     engine.authorize(policy["policy_id"], principal=_principal(system, "user"), mode="live")
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
-    assert result["snapshot"]["approval_status"] == "approved"
-    assert result["snapshot"]["approved_by"] == "policy_engine"
-    decisions = system.adapter.list_decisions("series", series["id"])
-    assert decisions[-1]["actor_type"] == "automation"
-    assert decisions[-1]["policy_id"] == policy["policy_id"]
-    # auto_run developed Episode/Product candidates
-    assert system.store.list_snapshots(EntityType.EPISODE)
+    # Mock guard (Nong P0): mock research can never auto-approve/run.
+    assert result["snapshot"]["approval_status"] == "pending"
+    assert "mock_data_blocked" in result["evaluations"][0]["reason"]
+    assert not system.store.list_snapshots(EntityType.EPISODE)
 
 
 def test_automation_unknown_never_pass_and_kill_switch(system):

@@ -271,7 +271,7 @@ def overview(request: Request):
                              ("Episodes", counts["episode"]),
                              ("Products", counts["product"]),
                              ("Chờ Káo duyệt", waiting)])
-    trend_result = flow_mod.fetch_trends()
+    trend_result = system.fetch_and_record_trends()
     trend_rows = flow_mod.public_trend_rows(trend_result)
     if trend_rows:
         trends_html = "".join(
@@ -307,9 +307,22 @@ def sheet_table(rows, columns):
         cells = ""
         for c in columns:
             v = r.get(c)
-            cells += f"<td>{esc(v if v is not None else '— thiếu')}</td>"
+            if c == "image" and v:
+                cells += (f"<td><img src='{esc(v)}' alt='' "
+                          "style='max-width:72px;border-radius:12px'></td>")
+            else:
+                cells += f"<td>{esc(v if v is not None else '— thiếu')}</td>"
         body_rows += f"<tr>{cells}</tr>"
     return f"<table><tr>{head}</tr>{body_rows}</table>"
+
+
+def _with_pain(row):
+    """Flatten audience_pain for Sheet columns; missing stays missing."""
+    pain = row.get("audience_pain") or {}
+    return {**row, "main_pain": pain.get("main_pain"),
+            "viewer_desire": pain.get("viewer_desire"),
+            "resolution_angle": pain.get("resolution_angle"),
+            "pain_evidence_status": pain.get("pain_evidence_status")}
 
 
 def _flow_payloads(record_type):
@@ -324,9 +337,12 @@ def _flow_payloads(record_type):
 
 
 @app.get("/trends", response_class=HTMLResponse)
-def trends_page(request: Request, sort: str = "commercial_relevance"):
-    result = flow_mod.fetch_trends()
-    rows = flow_mod.sheet_rows(flow_mod.public_trend_rows(result), sort_by=sort)
+def trends_page(request: Request, sort: str = "commercial_relevance",
+                q: str = "", evidence_status: str = ""):
+    result = system.fetch_and_record_trends()
+    filters = {k: v for k, v in (("q", q), ("evidence_status", evidence_status)) if v}
+    rows = flow_mod.sheet_rows(flow_mod.public_trend_rows(result),
+                               sort_by=sort, filters=filters)
     body = ("<p class='muted'>Tối đa 3 trends đã lọc; thiếu thì hiện ít hơn, "
             "không bù trend giả. Sắp xếp: ?sort=commercial_relevance</p>"
             + sheet_table(rows, ["keyword", "trend_metric", "trend_direction",
@@ -336,9 +352,11 @@ def trends_page(request: Request, sort: str = "commercial_relevance"):
 
 
 @app.get("/characters", response_class=HTMLResponse)
-def characters_page(request: Request):
+def characters_page(request: Request, sort: str = "name", q: str = ""):
     rows = [p["character"] for p in _flow_payloads("flow_plan")
             if p.get("character")]
+    rows = flow_mod.sheet_rows(rows, sort_by=sort,
+                               filters={"q": q} if q else None)
     return page("Characters", "<p class='muted'>Hồ sơ nhân vật/mascot "
                 "xuyên suốt series (MOCK).</p>"
                 + sheet_table(rows, ["name", "series", "personality", "role"]),
@@ -346,27 +364,65 @@ def characters_page(request: Request):
 
 
 @app.get("/content", response_class=HTMLResponse)
-def content_page(request: Request):
+def content_page(request: Request, sort: str = "series_title", q: str = ""):
     rows = [p["content_package"] for p in _flow_payloads("content_package")]
-    flat = [{**r, "schedule_status": (r.get("schedule") or {}).get("status")}
+    flat = [{**_with_pain(r),
+             "schedule_status": (r.get("schedule") or {}).get("status")}
             for r in rows]
+    flat = flow_mod.sheet_rows(flat, sort_by=sort,
+                               filters={"q": q} if q else None)
     return page("Content", "<p class='muted'>Chỉ từ Series/Episode/Product "
-                "đã duyệt; lịch đăng là PROPOSED_SCHEDULE.</p>"
+                "đã duyệt; lịch đăng là PROPOSED_SCHEDULE. Nội dung xoay "
+                "quanh nỗi đau người xem của tập; thiếu ghi thiếu.</p>"
                 + sheet_table(flat, ["series_title", "episode_title",
-                                     "product_name", "hook", "caption",
+                                     "main_pain", "viewer_desire",
+                                     "resolution_angle",
+                                     "pain_evidence_status",
+                                     "product_name", "product_pain_fit",
+                                     "product_pain_match_status",
+                                     "hook", "caption",
                                      "schedule_status"]), "/content")
 
 
 @app.get("/series", response_class=HTMLResponse)
-def series_page(request: Request):
-    return page("Series", "<p class='muted'>Mỗi Series là một mạch nghiên cứu lớn.</p>"
-                + entity_table(EntityType.SERIES, request), "/series")
+def series_page(request: Request, sort: str = "editorial_score", q: str = ""):
+    proposals = []
+    for payload in _flow_payloads("keyword_proposals"):
+        proposals += payload.get("series_proposals", [])
+    proposals = flow_mod.sheet_rows(
+        [_with_pain(p) for p in proposals], sort_by=sort,
+        filters={"q": q} if q else None)
+    body = ("<p class='muted'>Đề xuất Series (MOCK, chưa kiểm chứng) để "
+            "Káo xem và duyệt ở Approval Center/bảng dưới. Lọc ?q= · "
+            "sắp xếp ?sort=editorial_score</p>"
+            + sheet_table(proposals, ["title", "target_audience",
+                                      "main_pain", "viewer_desire",
+                                      "resolution_angle",
+                                      "editorial_angle", "editorial_score",
+                                      "commercial_fit", "cultural_risk",
+                                      "decision_status", "data_origin"])
+            + entity_table(EntityType.SERIES, request))
+    return page("Series", body, "/series")
 
 
 @app.get("/episodes", response_class=HTMLResponse)
-def episodes_page(request: Request):
+def episodes_page(request: Request, sort: str = "editorial_score",
+                  q: str = ""):
+    plan_rows = []
+    for payload in _flow_payloads("flow_plan"):
+        plan_rows += payload.get("episode_plan", [])
+    plan_rows = flow_mod.sheet_rows(
+        [_with_pain(r) for r in plan_rows], sort_by=sort,
+        filters={"q": q} if q else None)
     body = ("<p class='muted'>Editorial và Commercial luôn tách riêng; "
-            "xếp hạng chỉ theo Editorial.</p>"
+            "xếp hạng chỉ theo Editorial. Mỗi tập một nỗi đau chính của "
+            "người xem (MOCK, chưa kiểm chứng); thiếu ghi thiếu. "
+            "Lọc ?q= · sắp xếp ?sort=</p>"
+            + sheet_table(plan_rows, ["episode_no", "title", "topic",
+                                      "main_pain", "viewer_desire",
+                                      "resolution_angle",
+                                      "pain_evidence_status",
+                                      "editorial_score", "data_origin"])
             + entity_table(EntityType.EPISODE, request))
     for r in system.rank_episodes():
         body += (f"<div class='card'><b>{esc(r.get('title'))}</b>"
@@ -381,25 +437,48 @@ def episodes_page(request: Request):
 
 @app.get("/products", response_class=HTMLResponse)
 def products_page(request: Request, sort: str = "win_score",
-                  min_win_score: float = 0):
+                  min_win_score: float = 0, q: str = "",
+                  evidence_status: str = ""):
     candidates = []
-    for p in _flow_payloads("flow_plan"):
-        candidates += p.get("product_candidates", [])
-    rows = flow_mod.sheet_rows(
-        candidates, sort_by=sort,
-        filters={"win_score": min_win_score} if min_win_score else None)
+    for p in _flow_payloads("product_candidate"):
+        if p.get("candidate"):
+            candidates.append(p["candidate"])
+    if not candidates:
+        for p in _flow_payloads("flow_plan"):
+            candidates += p.get("product_candidates", [])
+    filters = {}
+    if min_win_score:
+        filters["win_score"] = min_win_score
+    if q:
+        filters["q"] = q
+    if evidence_status:
+        filters["evidence_status"] = evidence_status
+    rows = flow_mod.sheet_rows(candidates, sort_by=sort, filters=filters)
     body = ("<p class='muted'>Bảng sản phẩm tiềm năng kiểu Sheet (đã lọc "
             "một lần, Káo xem kỹ rồi duyệt tay hoặc tự động qua bộ lọc). "
             "Thiếu dữ liệu ghi thiếu; Win Score INCOMPLETE không tự qua lọc. "
             "Lọc: ?min_win_score=75 · Sắp xếp: ?sort=rating</p>"
-            + sheet_table(rows, ["name", "price", "currency",
+            + sheet_table(rows, ["image", "name", "price", "currency",
                                  "commission_rate",
                                  "commission_amount_expected",
                                  "purchase_count", "rating", "review_count",
-                                 "shop", "episode_fit", "win_score",
+                                 "shop", "episode_fit", "pain_fit",
+                                 "pain_match_status", "addressed_pain",
+                                 "win_score",
                                  "win_score_status", "data_completeness",
-                                 "evidence_status", "reason",
+                                 "evidence_status", "data_origin", "reason",
                                  "decision_status"])
+            + "".join(
+                f"<div class='card'><b>{esc(r.get('name'))}</b> "
+                f"<span class='muted'>MOCK/UNVERIFIED — duyệt tay gắn "
+                f"DECISION, không tự động</span>"
+                f"<form method='post' action='/decide/product/"
+                f"{esc(r.get('product_id'))}'>{csrf_field(request)}"
+                "<select name='decision'><option>approved</option>"
+                "<option>rejected</option><option>revision_requested</option>"
+                "</select><button class='soft'>Ghi quyết định</button>"
+                "</form></div>"
+                for r in rows if r.get("product_id"))
             + entity_table(EntityType.PRODUCT, request))
     return page("Products", body, "/products")
 
@@ -451,7 +530,7 @@ def decisions(entity_type: str, entity_id: str):
 
 
 @app.get("/automation", response_class=HTMLResponse)
-def automation_page(request: Request):
+def automation_page(request: Request, sort: str = "created_at", q: str = "", outcome: str = ""):
     body = ("<p class='muted'>Bộ lọc do Káo đặt: qua lọc thì tự duyệt/tự chạy "
             "theo ủy quyền, không qua thì chờ duyệt tay. Mặc định shadow mode.</p>")
     body += f"""<div class='card'><h3>Tạo bộ lọc</h3>
@@ -482,7 +561,10 @@ def automation_page(request: Request):
     <select name='on'><option value='1'>Bật (dừng automation)</option>
     <option value='0'>Tắt</option></select><button>Áp dụng</button></form></div>
     <h2>Đánh giá gần nhất</h2>"""
-    for e in policies.list_evaluations(20):
+    evaluations = flow_mod.sheet_rows(
+        policies.list_evaluations(50), sort_by=sort,
+        filters={k: v for k, v in (("q", q), ("outcome", outcome)) if v})
+    for e in evaluations[:20]:
         body += (f"<div class='card'>{esc(e['entity_type'])}/{esc(e['entity_id'])}"
                  f" · <b>{esc(e['outcome'])}</b> · {esc(e['mode'])} · "
                  f"{esc(e['action_taken'])} <span class='muted'>{esc(e['reason'])}</span></div>")
@@ -538,10 +620,14 @@ def connections_page(request: Request):
     status = connections.status()
     login_entry = muse_login_entry()
     body = f"""<div class='card'><b>Đăng nhập Muse ngay trong app</b>
-    <p class='muted'>Đăng nhập một lần rồi thôi; phiên lưu bền vững trong
-    kho app, chỉ hỏi lại khi xóa cache/đăng xuất/phiên bị thu hồi.
-    App không thu/lưu mật khẩu. Người được share app thao tác y như vậy
-    với tài khoản của họ.</p>
+    <p class='muted'>Giới hạn thật: Muse/Claude chưa cấp OAuth/OIDC công
+    khai để app local quản lý phiên web; đường chính thức của Claude là
+    API key, đăng nhập trình duyệt thuộc về trình duyệt. App không giả
+    lập CONNECTED, không thu/lưu mật khẩu. Token từ luồng chính thức
+    được lưu mã hóa trong kho app, tách theo người dùng, đăng nhập một
+    lần rồi thôi; chỉ hỏi lại khi xóa dữ liệu app/đăng xuất/phiên bị
+    thu hồi. Người được share app thao tác y như vậy với tài khoản
+    của họ.</p>
     <a class='btn' href='{esc(login_entry['login_url'])}' target='_blank'
     rel='noopener'>Đăng nhập Muse</a>
     <a class='btn' href='{esc(login_entry['claude_login_url'])}'

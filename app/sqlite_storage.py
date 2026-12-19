@@ -27,7 +27,7 @@ from .storage_contracts import (
 )
 
 APP_VERSION = "2.0.0-sqlite"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _TABLE_BY_TAB = {"SERIES": "series", "EPISODES": "episodes", "PRODUCTS": "products"}
 _ENTITY_BY_TAB = {"SERIES": "series", "EPISODES": "episode", "PRODUCTS": "product"}
@@ -250,6 +250,36 @@ _DDL = [
             CHECK (metric_kind IN ('actual','estimate','observation','mixed')),
         pricing TEXT NOT NULL DEFAULT 'free',
         updated_at TEXT NOT NULL DEFAULT '')""",
+    # Provider session vault (schema v5): encrypted tokens only, never
+    # plaintext, never passwords; isolated per local user + provider.
+    """CREATE TABLE IF NOT EXISTS provider_sessions (
+        user_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'NOT_CONNECTED'
+            CHECK (status IN ('NOT_CONNECTED','AUTH_PENDING','CONNECTED',
+                   'REFRESHING','REAUTH_REQUIRED','REVOKED',
+                   'CONNECTION_ERROR')),
+        account_label TEXT NOT NULL DEFAULT '',
+        access_token_enc TEXT NOT NULL DEFAULT '',
+        refresh_token_enc TEXT NOT NULL DEFAULT '',
+        expires_at TEXT NOT NULL DEFAULT '',
+        scopes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(scopes_json)),
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (user_id, provider))""",
+    # Durable trend provenance/evidence (schema v5): RSS fetch record
+    # with source URL + content hash, kept internal (not main tables).
+    """CREATE TABLE IF NOT EXISTS trend_evidence (
+        evidence_id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        source_url TEXT NOT NULL DEFAULT '',
+        content_hash TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT '',
+        trends_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trends_json)),
+        provenance_json TEXT NOT NULL DEFAULT '{}'
+            CHECK (json_valid(provenance_json)),
+        UNIQUE (source_id, content_hash, fetched_at))""",
     """CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
         checksum TEXT NOT NULL,

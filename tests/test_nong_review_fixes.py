@@ -120,12 +120,12 @@ def test_evidence_provenance_in_automation_decision(system):
     engine.authorize(policy["policy_id"], principal=_principal(system),
                      scopes=["auto_approve"])
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
-    assert result["snapshot"]["approval_status"] == "approved"
-    decision = system.adapter.list_decisions("series", series["id"])[-1]
-    evidence_ids = json.loads(decision["evidence_log_ids_json"])
-    assert len(evidence_ids) >= 3  # raw + validation + normalize/evaluate
-    assert series["last_applied_log_id"] not in evidence_ids or \
-        len(evidence_ids) > 1
+    # Mock guard: evidence provenance is recorded, but mock data blocks
+    # the automation DECISION entirely.
+    assert result["snapshot"]["approval_status"] == "pending"
+    assert "mock_data_blocked" in result["evaluations"][0]["reason"]
+    evidence_ids = result["evaluations"][0]["evidence_log_ids"]
+    assert len(evidence_ids) >= 3
     log_types = {r["log_id"]: r["record_type"]
                  for r in system.store.list_logs()}
     assert all(log_types[i] in {"claude_research_result", "mu_validation",
@@ -142,12 +142,12 @@ def test_scope_separation_auto_run_without_auto_approve(system):
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
     assert result["snapshot"]["approval_status"] == "pending"
     assert not system.store.list_snapshots(EntityType.EPISODE)
-    # Human approves; now auto_run develops candidates.
+    # Human approves; mock guard still blocks auto-execute.
     system.decide("user", EntityType.SERIES, series["id"], "approved")
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
-    assert "auto_run" in result["evaluations"][0]["action"]
-    assert system.store.list_snapshots(EntityType.EPISODE)
-    assert system.store.list_snapshots(EntityType.PRODUCT)
+    assert "auto_run" not in result["evaluations"][0]["action"]
+    assert "mock_data_blocked" in result["evaluations"][0]["reason"]
+    assert not system.store.list_snapshots(EntityType.EPISODE)
 
 
 def test_atomic_log_projection_rollback(system, monkeypatch):
