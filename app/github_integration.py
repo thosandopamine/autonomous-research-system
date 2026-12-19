@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .repo_research import build_task, render_task_body, result_from_comments, TaskContractError
+
 REPO_OWNER = "thosandopamine"
 REPO_NAME = "autonomous-research-system"
 REPO_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}"
@@ -168,3 +170,37 @@ class GitHubIntegration:
         return {"number": created.get("number"),
                 "url": created.get("html_url", ""),
                 "title": created.get("title", title)}
+
+
+    # -- anonymous Research Agent task queue -------------------------------
+    def create_research_task(self, keyword: str) -> dict:
+        """Publish a PII-screened task to GitHub. No model is invoked here."""
+        try:
+            task = build_task(keyword)
+        except TaskContractError as exc:
+            raise GitHubError(str(exc)) from exc
+        token = self._token()
+        if not token:
+            raise GitHubError("MODEL_UNAVAILABLE: GitHub task dispatch is not configured")
+        created = self._fetch(
+            f"{API_BASE}/issues", token=token, method="POST",
+            payload={
+                "title": f"[CAPCAP RESEARCH] {task['keyword'][:120]}",
+                "body": render_task_body(task),
+                "labels": ["research-task", "chatgpt-agent"],
+            })
+        return {
+            "task_id": task["task_id"],
+            "issue_number": created.get("number"),
+            "issue_url": created.get("html_url", ""),
+            "status": "QUEUED",
+        }
+
+    def fetch_research_result(self, issue_number: int, task_id: str) -> dict:
+        """Read comments and accept only a result with the exact task ID."""
+        if not isinstance(issue_number, int) or issue_number < 1:
+            raise GitHubError("invalid_issue_number")
+        comments = self._fetch(f"{API_BASE}/issues/{issue_number}/comments")
+        if not isinstance(comments, list):
+            raise GitHubError("invalid_comments_response")
+        return result_from_comments(comments, task_id)
