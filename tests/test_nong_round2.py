@@ -299,8 +299,9 @@ def test_authorize_requires_real_principal(system):
 
 def test_connection_status_flags_never_ready_unverified(system, monkeypatch):
     center = ConnectionCenter(system.adapter.db_path)
-    status = center.configure("browser", "Claude", browser_logged_in=True)
-    assert status["configured"] and status["credential_present"]
+    status = center.configure("browser", "Claude")
+    assert status["configured"] and not status["credential_present"]
+    assert status["status"] == "needs_login"
     assert not status["authenticated"]
     assert not status["connection_test_passed"]
     assert not status["research_enabled"]

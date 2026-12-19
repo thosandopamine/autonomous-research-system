@@ -387,20 +387,29 @@ def content_page(request: Request, sort: str = "series_title", q: str = ""):
 @app.get("/series", response_class=HTMLResponse)
 def series_page(request: Request, sort: str = "editorial_score", q: str = ""):
     proposals = []
-    for payload in _flow_payloads("keyword_proposals"):
-        proposals += payload.get("series_proposals", [])
+    for snap in system.store.list_snapshots(EntityType.SERIES):
+        proposals += system.list_series_proposals(snap["id"])
     proposals = flow_mod.sheet_rows(
         [_with_pain(p) for p in proposals], sort_by=sort,
         filters={"q": q} if q else None)
     body = ("<p class='muted'>Đề xuất Series (MOCK, chưa kiểm chứng) để "
             "Káo xem và duyệt ở Approval Center/bảng dưới. Lọc ?q= · "
             "sắp xếp ?sort=editorial_score</p>"
-            + sheet_table(proposals, ["title", "target_audience",
+            + sheet_table(proposals, ["proposal_id", "title", "target_audience",
                                       "main_pain", "viewer_desire",
                                       "resolution_angle",
                                       "editorial_angle", "editorial_score",
                                       "commercial_fit", "cultural_risk",
                                       "decision_status", "data_origin"])
+            + "".join(
+                f"<div class='card'><b>{esc(p.get('title'))}</b> "
+                f"<span class='muted'>{esc(p.get('proposal_id'))}</span>"
+                f"<form method='post' action='/series/{esc(p.get('series_id'))}"
+                f"/select-proposal'>{csrf_field(request)}"
+                f"<input type='hidden' name='proposal_id' "
+                f"value='{esc(p.get('proposal_id'))}'>"
+                "<button class='soft'>Chọn & duyệt proposal này</button>"
+                "</form></div>" for p in proposals)
             + entity_table(EntityType.SERIES, request))
     return page("Series", body, "/series")
 
@@ -619,6 +628,16 @@ def export_report():
 def connections_page(request: Request):
     status = connections.status()
     login_entry = muse_login_entry()
+    try:
+        principal = owner_auth.authenticate_principal(
+            request.cookies.get("ars_session"), None, require_csrf=False)
+        vault_status = connections.provider_session_status(principal.username)
+    except Exception:
+        vault_status = {}
+    vault_html = "".join(
+        f"<div class='card'><b>{esc(k)}</b>: {esc(v['status'])}"
+        f"<br><span class='muted'>{esc(v['official_mechanism']['limitation'])}"
+        "</span></div>" for k, v in vault_status.items())
     body = f"""<div class='card'><b>Đăng nhập Muse ngay trong app</b>
     <p class='muted'>Giới hạn thật: Muse/Claude chưa cấp OAuth/OIDC công
     khai để app local quản lý phiên web; đường chính thức của Claude là
@@ -655,26 +674,25 @@ def connections_page(request: Request):
     <option value='api'>API</option></select>
     <input name='account_label' placeholder='Nhãn tài khoản Claude'>
     <input name='secret_ref' placeholder='env:ANTHROPIC_API_KEY hoặc vault:claude'>
-    <label><input type='checkbox' name='browser_logged_in' value='1'>
-    Đã đăng nhập Claude trong trình duyệt Muse</label>
+    <p class='muted'>Không có ô tự khai “đã đăng nhập”: Muse/Claude
+    chưa cấp OAuth/OIDC công khai cho app local quản lý phiên web.
+    Phiên chỉ được lưu mã hóa (Fernet) sau xác thực chính thức.</p>
     <button>Lưu kết nối (cần đăng nhập chủ app)</button></form>
     <p class='muted'>Không bao giờ dán API key vào đây; chỉ nhập tham chiếu
     tới kho an toàn.</p></div>"""
-    return page("Connection Center", body, "/connections")
+    return page("Connection Center", body + vault_html, "/connections")
 
 
 @app.post("/connections")
 def configure_connection(request: Request, mode: str = Form(...),
                          account_label: str = Form(""),
                          secret_ref: str = Form(""),
-                         browser_logged_in: str = Form(""),
                          csrf_token: str = Form("")):
     principal, err = require_owner(request, csrf_token)
     if err:
         return err
     try:
-        connections.configure(mode, account_label, secret_ref,
-                              browser_logged_in=browser_logged_in == "1")
+        connections.configure(mode, account_label, secret_ref)
     except ConnectionError_ as exc:
         return page("Cấu hình không hợp lệ",
                     f"<div class='card'>{esc(exc)}</div>", "/connections")
@@ -868,6 +886,22 @@ def decide(request: Request, entity_type: str, entity_id: str,
                         f"<div class='card'>Phát triển ứng viên lỗi: {esc(exc)}</div>",
                         "/approvals")
     return RedirectResponse("/approvals", status_code=303)
+
+
+@app.post("/series/{series_id}/select-proposal")
+def select_proposal(request: Request, series_id: str,
+                    proposal_id: str = Form(...),
+                    csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    try:
+        system.select_series_proposal(series_id, proposal_id)
+        system.continue_after_series_approval(series_id)
+    except (PermissionDenied, KeyError, ValueError, WorkflowBlocked) as exc:
+        return page("Không chọn được proposal",
+                    f"<div class='card'>{esc(exc)}</div>", "/series")
+    return RedirectResponse("/episodes", status_code=303)
 
 
 @app.post("/automation/policy")

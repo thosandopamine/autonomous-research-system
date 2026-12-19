@@ -19,6 +19,7 @@ import sqlite3
 from pathlib import Path
 
 from .models import now_iso
+from .session_vault import OFFICIAL_MECHANISM, ProviderSessionManager
 
 CONNECTION_MODES = ("mock", "manual", "browser", "api")
 _SECRET_REF_RE = re.compile(r"^(env|vault):[A-Za-z0-9_.\-]{2,64}$")
@@ -251,7 +252,7 @@ class ConnectionCenter:
             conn.close()
 
     def configure(self, mode: str, account_label: str = "",
-                  secret_ref: str = "", browser_logged_in: bool = False) -> dict:
+                  secret_ref: str = "") -> dict:
         """Store configuration only — never a key, and never claim
         'ready': configured != credential present != authenticated !=
         connection test passed != research enabled. Reconfiguring
@@ -268,9 +269,12 @@ class ConnectionCenter:
         elif secret_ref and not _SECRET_REF_RE.match(secret_ref):
             raise ConnectionError_("secret_ref must be env:NAME or vault:name")
         if mode == "browser":
-            credential_present = bool(browser_logged_in)
-            status = "configured_unverified" if credential_present \
-                else "needs_login"
+            # No self-marked "already logged in" checkbox: Muse/Claude
+            # web login belongs to the browser and no public OAuth flow
+            # lets this app own that session. Honest needs_login until
+            # an official-flow session exists in the vault.
+            credential_present = False
+            status = "needs_login"
         elif mode == "api":
             credential_present = self._secret_available(secret_ref)
             status = "configured_unverified" if credential_present \
@@ -307,6 +311,15 @@ class ConnectionCenter:
         if secret_ref.startswith("env:"):
             return bool(os.environ.get(secret_ref[4:]))
         return False  # vault resolution happens at runtime, not stored here
+
+    def session_manager(self) -> ProviderSessionManager:
+        return ProviderSessionManager(self.db_path)
+
+    def provider_session_status(self, user_id: str) -> dict:
+        """Connection Center view of vault sessions (no tokens)."""
+        mgr = self.session_manager()
+        return {provider: mgr.status(user_id, provider)
+                for provider in ("muse", "claude")}
 
     def test_connection(self) -> dict:
         """Real connection test hook. Phase 4 not connected yet, so this
@@ -354,6 +367,12 @@ class ConnectionCenter:
             "research_enabled": research_enabled,
             "status": display,
             "research_mode": "mock",  # until Phase 3/4 connectors land
+            "official_mechanism": OFFICIAL_MECHANISM,
+            "oauth_limitation": (
+                "Muse/Claude chưa cấp OAuth/OIDC công khai để app local "
+                "quản lý phiên web; không có checkbox tự khai đã đăng "
+                "nhập. Phiên chỉ vào kho khi qua xác thực chính thức "
+                "(API key đã validate / luồng chính thức của provider)."),
         })
         return conn
 

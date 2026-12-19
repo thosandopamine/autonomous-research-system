@@ -262,9 +262,9 @@ def test_owner_auth_session_csrf(system):
 def test_connection_center_modes_and_secret_ref(system, monkeypatch):
     center = ConnectionCenter(system.adapter.db_path)
     assert center.status()["mode"] == "mock"
-    browser = center.configure("browser", "Claude của Káo",
-                               browser_logged_in=True)
-    assert browser["status"] == "configured_unverified"
+    browser = center.configure("browser", "Claude của Káo")
+    assert browser["status"] == "needs_login"
+    assert not browser["credential_present"]
     assert not browser["authenticated"] and not browser["research_enabled"]
     with pytest.raises(ConnectionError_):
         center.configure("api", secret_ref="sk-ant-plaintext-key")

@@ -140,13 +140,12 @@ def _manager(tmp_path, **kw):
 
 def test_session_vault_encrypted_persistent_isolated(tmp_path):
     system, mgr = _manager(tmp_path)
-    mgr.store_session("kao", "claude", access_token="tok-secret-123",
-                      refresh_token="ref-secret-456", account_label="Káo")
-    mgr.store_session("guest", "claude", access_token="tok-guest-789")
+    mgr.complete_official_auth("kao", "claude", verifier=lambda: {"access_token": "tok-secret-123", "refresh_token": "ref-456"})
+    mgr.complete_official_auth("guest", "claude", verifier=lambda: {"access_token": "tok-guest-789"})
     raw = sqlite3.connect(system.adapter.db_path).execute(
         "SELECT access_token_enc FROM provider_sessions "
         "WHERE user_id='kao'").fetchone()[0]
-    assert "tok-secret-123" not in raw and raw.startswith("v1:")
+    assert "tok-secret-123" not in raw and raw.startswith("v2:")
     # Persistence: a fresh manager instance reads the same session.
     mgr2 = ProviderSessionManager(system.adapter.db_path)
     assert mgr2.get_access_token("kao", "claude") == "tok-secret-123"
@@ -167,8 +166,7 @@ def test_session_refresh_revoke_expiry(tmp_path):
                               "expires_at": (datetime.now(timezone.utc)
                                              + timedelta(hours=1)).isoformat()},
         revoker=lambda tok: calls.append(tok))
-    mgr.store_session("kao", "claude", access_token="tok-old",
-                      refresh_token="ref-1", expires_at=past)
+    mgr.complete_official_auth("kao", "claude", verifier=lambda: {"access_token": "tok-old", "refresh_token": "ref-old", "expires_at": past})
     assert mgr.get_access_token("kao", "claude") == "tok-fresh"
     mgr.revoke("kao", "claude")
     assert calls == ["tok-fresh"]
@@ -176,7 +174,7 @@ def test_session_refresh_revoke_expiry(tmp_path):
     assert mgr.get_access_token("kao", "claude") is None
     # Expired with no official refresher: honest REAUTH_REQUIRED.
     mgr2 = ProviderSessionManager(system.adapter.db_path)
-    mgr2.store_session("kao", "muse", access_token="tok-x", expires_at=past)
+    mgr2.complete_official_auth("kao", "muse", verifier=lambda: {"access_token": "tok-muse-x", "expires_at": past})
     assert mgr2.status("kao", "muse")["status"] == "REAUTH_REQUIRED"
     assert mgr2.get_access_token("kao", "muse") is None
 

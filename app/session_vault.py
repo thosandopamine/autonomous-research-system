@@ -24,8 +24,11 @@ import json
 import os
 import secrets
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from .models import now_iso
 
@@ -65,61 +68,101 @@ def _unb64(text: str) -> bytes:
 
 
 class _Cipher:
-    """Encrypt-then-MAC stream cipher from stdlib primitives.
+    """Fernet (AES-128-CBC + HMAC-SHA256, cryptography library).
 
-    Key material lives in a 0600 key file beside the DB (the internal
-    vault), never in the DB/bundle/export. Per-message random nonce;
-    HMAC-SHA256 tag verified before decrypting.
+    Key material lives in a 0600 key file in a 0700 vault directory
+    beside the DB, never in DB/bundle/export/log. Legacy v1 blobs
+    (pre-Fernet encrypt-then-MAC) remain decryptable for migration;
+    new writes are always v2 Fernet tokens.
     """
 
     def __init__(self, key_path: Path):
         self.key_path = Path(key_path)
+        self.key_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.key_path.parent, 0o700)
+        except OSError:
+            pass
         if self.key_path.exists():
-            key = _unb64(self.key_path.read_text().strip())
-            if len(key) != 32:
-                raise VaultError("vault key file corrupt")
+            raw = self.key_path.read_bytes().strip()
+            # Tighten permissions on an existing key file, fail if the
+            # file is group/world-readable and cannot be tightened.
+            try:
+                os.chmod(self.key_path, 0o600)
+            except OSError as exc:
+                raise VaultError("vault key permissions cannot be secured") from exc
+            if stat.S_IMODE(self.key_path.stat().st_mode) & 0o077:
+                raise VaultError("vault key file permissions too open")
+            try:
+                self._fernet = Fernet(raw)
+                self._legacy_key = None
+            except Exception:
+                # Legacy raw 32-byte key: keep for v1 decrypt, derive a
+                # Fernet key from it so new writes are Fernet.
+                legacy = _unb64(raw.decode())
+                if len(legacy) != 32:
+                    raise VaultError("vault key file corrupt")
+                self._legacy_key = legacy
+                self._fernet = Fernet(base64.urlsafe_b64encode(
+                    hmac.new(legacy, b"ars-vault-fernet",
+                             hashlib.sha256).digest()))
         else:
-            key = secrets.token_bytes(32)
-            self.key_path.parent.mkdir(parents=True, exist_ok=True)
+            key = Fernet.generate_key()
             fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                          0o600)
             try:
-                os.write(fd, _b64(key).encode())
+                os.write(fd, key)
             finally:
                 os.close(fd)
-        self._enc_key = hmac.new(key, b"ars-vault-enc", hashlib.sha256).digest()
-        self._mac_key = hmac.new(key, b"ars-vault-mac", hashlib.sha256).digest()
-
-    def _stream(self, nonce: bytes, length: int) -> bytes:
-        out, counter = b"", 0
-        while len(out) < length:
-            out += hmac.new(self._enc_key, nonce + counter.to_bytes(4, "big"),
-                            hashlib.sha256).digest()
-            counter += 1
-        return out[:length]
+            os.chmod(self.key_path, 0o600)
+            self._fernet = Fernet(key)
+            self._legacy_key = None
 
     def encrypt(self, plaintext: str) -> str:
         if not plaintext:
             return ""
-        nonce = secrets.token_bytes(16)
-        data = plaintext.encode()
-        cipher = bytes(a ^ b for a, b in zip(data, self._stream(nonce, len(data))))
-        tag = hmac.new(self._mac_key, nonce + cipher, hashlib.sha256).digest()
-        return "v1:" + _b64(nonce + tag + cipher)
+        return "v2:" + self._fernet.encrypt(plaintext.encode()).decode()
 
     def decrypt(self, blob: str) -> str:
         if not blob:
             return ""
-        if not blob.startswith("v1:"):
-            raise VaultError("unknown vault blob version")
-        raw = _unb64(blob[3:])
-        nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
-        expected = hmac.new(self._mac_key, nonce + cipher,
-                            hashlib.sha256).digest()
-        if not hmac.compare_digest(tag, expected):
-            raise VaultError("vault blob tampered or wrong key")
-        data = bytes(a ^ b for a, b in zip(cipher, self._stream(nonce, len(cipher))))
-        return data.decode()
+        if blob.startswith("v2:"):
+            try:
+                return self._fernet.decrypt(blob[3:].encode()).decode()
+            except InvalidToken as exc:
+                raise VaultError("vault blob tampered or wrong key") from exc
+        if blob.startswith("v1:") and self._legacy_key is not None:
+            enc = hmac.new(self._legacy_key, b"ars-vault-enc",
+                           hashlib.sha256).digest()
+            mac = hmac.new(self._legacy_key, b"ars-vault-mac",
+                           hashlib.sha256).digest()
+            raw = _unb64(blob[3:])
+            nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
+            expected = hmac.new(mac, nonce + cipher, hashlib.sha256).digest()
+            if not hmac.compare_digest(tag, expected):
+                raise VaultError("vault blob tampered or wrong key")
+            stream, counter = b"", 0
+            while len(stream) < len(cipher):
+                stream += hmac.new(enc, nonce + counter.to_bytes(4, "big"),
+                                   hashlib.sha256).digest()
+                counter += 1
+            return bytes(a ^ b for a, b in zip(cipher, stream)).decode()
+        raise VaultError("unknown vault blob version")
+
+
+class _VerifiedGrant:
+    """Internal proof tokens came from an official auth flow.
+
+    Only complete_official_auth()/provision_api_key()/refresh() can
+    mint one (module-private constructor token); arbitrary callers
+    cannot store a token and self-mark CONNECTED.
+    """
+    _TOKEN = object()
+
+    def __init__(self, token, method: str):
+        if token is not _VerifiedGrant._TOKEN:
+            raise VaultError("tokens are accepted only via official auth")
+        self.method = method
 
 
 class ProviderSessionManager:
@@ -152,12 +195,69 @@ class ProviderSessionManager:
         if provider not in PROVIDERS:
             raise VaultError(f"unknown provider {provider!r}")
 
-    def store_session(self, user_id: str, provider: str, *,
-                      access_token: str, refresh_token: str = "",
-                      expires_at: str = "", account_label: str = "",
-                      scopes: list | None = None) -> dict:
-        """Store tokens from an official flow, encrypted. Passwords are
-        refused outright."""
+    def complete_official_auth(self, user_id: str, provider: str, *,
+                               verifier, account_label: str = "") -> dict:
+        """Complete an OFFICIAL auth flow and store its tokens.
+
+        ``verifier`` is the provider-flow callable (OAuth callback
+        exchange / official token endpoint) returning
+        {access_token, refresh_token?, expires_at?, scopes?,
+        account_label?}. Without a verifier result there is no
+        session and never a self-marked CONNECTED. Muse/Claude web
+        login has no such public flow for local apps today, so the UI
+        states that limit instead of faking it.
+        """
+        self._check(user_id, provider)
+        if not callable(verifier):
+            raise VaultError(
+                "official auth verifier required; arbitrary tokens are "
+                "not accepted")
+        try:
+            grant = verifier()
+        except Exception as exc:
+            raise VaultError(f"official auth failed: {type(exc).__name__}") from exc
+        if not grant or not grant.get("access_token"):
+            raise VaultError("official auth returned no access token")
+        return self._store_verified_session(
+            _VerifiedGrant(_VerifiedGrant._TOKEN, "official_auth"),
+            user_id, provider, access_token=grant["access_token"],
+            refresh_token=grant.get("refresh_token", ""),
+            expires_at=grant.get("expires_at", ""),
+            account_label=grant.get("account_label", account_label),
+            scopes=grant.get("scopes"))
+
+    def provision_api_key(self, user_id: str, provider: str, *,
+                          api_key: str, validator,
+                          account_label: str = "") -> dict:
+        """Store an API key ONLY after official validation succeeds
+        (e.g. provider API identity check). No validator, no session."""
+        self._check(user_id, provider)
+        if not api_key or not callable(validator):
+            raise VaultError("api key + official validator required")
+        try:
+            ok = validator(api_key)
+        except Exception as exc:
+            raise VaultError(
+                f"api key validation failed: {type(exc).__name__}") from exc
+        if not ok:
+            raise VaultError("api key rejected by official validation")
+        return self._store_verified_session(
+            _VerifiedGrant(_VerifiedGrant._TOKEN, "api_key_validated"),
+            user_id, provider, access_token=api_key,
+            account_label=account_label, scopes=["api"])
+
+    def store_session(self, *args, **kwargs):
+        raise VaultError(
+            "store_session removed: tokens are accepted only via "
+            "complete_official_auth() or provision_api_key()")
+
+    def _store_verified_session(self, grant: _VerifiedGrant,
+                                user_id: str, provider: str, *,
+                                access_token: str, refresh_token: str = "",
+                                expires_at: str = "", account_label: str = "",
+                                scopes: list | None = None) -> dict:
+        if not isinstance(grant, _VerifiedGrant):
+            raise VaultError("tokens are accepted only via official auth")
         self._check(user_id, provider)
         if not access_token:
             raise VaultError("access_token required")
@@ -275,7 +375,8 @@ class ProviderSessionManager:
         if not fresh or not fresh.get("access_token"):
             self._set_status(user_id, provider, "REAUTH_REQUIRED")
             return False
-        self.store_session(
+        self._store_verified_session(
+            _VerifiedGrant(_VerifiedGrant._TOKEN, "official_refresh"),
             user_id, provider, access_token=fresh["access_token"],
             refresh_token=fresh.get("refresh_token")
             or self.cipher.decrypt(row["refresh_token_enc"]),

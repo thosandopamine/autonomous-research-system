@@ -72,3 +72,9 @@ và không auto-eligible. Policy Engine chặn `data_origin=mock` cho cả
 auto-approve lẫn auto-execute; mock chỉ duyệt tay. Trend tối đa 3 cứng
 kể cả khi xin limit lớn hơn; gambling/cá cược chặn cứng trước ngoại lệ
 văn hóa Tết. Provenance RSS lưu bền vững ở `trend_evidence` (nội bộ).
+
+## Fix Pack 2 (Nong review 4cb0f94)
+- Session Vault dùng Fernet (`cryptography`), khóa file 0600 trong thư mục 0700; token chỉ vào kho qua xác thực chính thức (`complete_official_auth` verifier / `provision_api_key` validator), không còn `store_session` tự khai CONNECTED, không checkbox browser_logged_in. Muse/Claude chưa cấp OAuth/OIDC công khai cho app local quản lý phiên web — UI ghi rõ giới hạn.
+- Pain enforcement trực tiếp trong `PolicyEngine.evaluate_and_act`: Product chỉ auto khi `pain_fit >= 70` và `pain_match_status == MATCH` nhất quán từ candidate/projection; thiếu/không đạt/không nhất quán → UNKNOWN/BLOCKED, không auto.
+- Series proposal có `proposal_id` ổn định; chọn từng proposal ghi DECISION, entity cập nhật từ đúng proposal đã chọn, Episode phát triển từ proposal đó.
+- RSS integrity: `content_hash` = SHA-256 nội dung RSS thực tế, `normalized_hash` phủ toàn bộ trường nguồn đã chuẩn hóa (kể cả mục bị lọc), `fetch_status`/`error_type` chính xác khi lỗi.

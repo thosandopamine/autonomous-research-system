@@ -9,6 +9,7 @@ all AI modules are permission-blocked from deciding or approving.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Protocol
 
@@ -291,6 +292,66 @@ class ResearchSystem:
         result["series_proposals"] = flow_mod.propose_series(keyword)
         return result
 
+    @staticmethod
+    def _log_payload(row: dict) -> dict:
+        payload = row.get("payload")
+        if isinstance(payload, dict):
+            return payload
+        try:
+            return json.loads(row.get("payload_json") or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    def list_series_proposals(self, series_id: str) -> list[dict]:
+        """Individual Series proposals (stable IDs) for selection."""
+        for row in self.store.list_logs(EntityType.SERIES, series_id):
+            if row.get("record_type") == "keyword_proposals":
+                payload = self._log_payload(row)
+                return [{**p, "series_id": series_id}
+                        for p in payload.get("series_proposals", [])]
+        return []
+
+    def selected_series_proposal(self, series_id: str) -> dict | None:
+        selected = None
+        for row in self.store.list_logs(EntityType.SERIES, series_id):
+            if row.get("record_type") == "series_proposal_selected":
+                selected = self._log_payload(row).get("proposal")
+        return selected
+
+    def select_series_proposal(self, series_id: str, proposal_id: str,
+                               actor: str = "user") -> dict:
+        """Choose ONE proposal: entity title/fields update from exactly
+        that proposal and approval is recorded as a DECISION log.
+        Idempotent for re-selecting the same proposal."""
+        if actor != "user":
+            raise PermissionDenied("only the user may select a proposal")
+        series = self.store.get_snapshot(EntityType.SERIES, series_id)
+        if not series:
+            raise KeyError(f"series {series_id} not found")
+        proposal = next((p for p in self.list_series_proposals(series_id)
+                         if p.get("proposal_id") == proposal_id), None)
+        if proposal is None:
+            raise KeyError(f"proposal {proposal_id} not found for series")
+        current = self.selected_series_proposal(series_id)
+        if current and current.get("proposal_id") == proposal_id \
+                and series.get("approval_status") == "approved" \
+                and series.get("title") == proposal["title"]:
+            return series
+        self.store.commit_log_and_snapshot(ResearchLog(
+            entity_type=EntityType.SERIES, entity_id=series_id,
+            data_layer=DataLayer.ANALYSIS,
+            record_type="series_proposal_selected",
+            payload={"proposal": proposal, "proposal_id": proposal_id,
+                     "snapshot": {"title": proposal["title"],
+                                  "summary": proposal.get(
+                                      "editorial_angle", "")}},
+            dedupe_key=f"series-proposal-selected:{series_id}:{proposal_id}:"
+                       f"{new_id('s')}",
+            module="flow", source="user"))
+        return self.approvals.decide(
+            "user", EntityType.SERIES, series_id, "approved",
+            note=f"selected_proposal:{proposal_id}")
+
     def continue_after_series_approval(self, series_id: str) -> dict:
         """After the USER approves a Series, develop the FULL episode
         plan as real Episode entities (idempotent by title), product
@@ -303,7 +364,8 @@ class ResearchSystem:
         if series.get("approval_status") != "approved":
             raise WorkflowBlocked(
                 "continue_after_series_approval requires a user-approved Series")
-        title = series["title"]
+        selected = self.selected_series_proposal(series_id)
+        title = (selected or {}).get("title") or series["title"]
         plan = flow_mod.propose_episodes(title)
         episodes = []
         for item in plan:
@@ -353,6 +415,8 @@ class ResearchSystem:
                 payload={"episode_plan": plan,
                          "episode_ids": episodes,
                          "character": flow_mod.propose_character(title),
+                         "selected_proposal_id": (selected or {}).get(
+                             "proposal_id"),
                          "product_candidates": [
                              {**c, "product_id": pid,
                               "episode_id": first_episode_id}

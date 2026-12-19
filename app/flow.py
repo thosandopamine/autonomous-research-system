@@ -6,6 +6,7 @@ Research proposals are MOCK until Phase 3/4, except Google Trends RSS
 (public, no login)."""
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 import urllib.request
@@ -108,9 +109,22 @@ def parse_trends_rss(xml_text: str) -> list[dict]:
         if not title:
             continue
         traffic = item.findtext("ht:approx_traffic", "", ns).strip()
-        items.append({"keyword": title, "trend_metric": traffic or None,
-                      "trend_direction": "rising",
-                      "published_at": (item.findtext("pubDate") or "").strip()})
+        items.append({
+            "keyword": title, "trend_metric": traffic or None,
+            "trend_direction": "rising",
+            "published_at": (item.findtext("pubDate") or "").strip(),
+            "link": (item.findtext("link") or "").strip(),
+            "description": (item.findtext("description") or "").strip(),
+            "picture": (item.findtext("ht:picture") or "").strip(),
+            "picture_source": (item.findtext(
+                "ht:picture_source", "", ns) or "").strip(),
+            "news": [{
+                "title": (n.findtext("ht:news_item_title", "", ns) or "").strip(),
+                "url": (n.findtext("ht:news_item_url", "", ns) or "").strip(),
+                "source": (n.findtext(
+                    "ht:news_item_source", "", ns) or "").strip(),
+            } for n in item.findall("ht:news_item", ns)],
+        })
     return items
 
 
@@ -120,49 +134,85 @@ MAX_TRENDS = 3
 def fetch_trends(opener=None, limit: int = 3) -> dict:
     """Hard-capped at MAX_TRENDS=3 filtered trends regardless of the
     requested limit; fewer is fine, never padded. Provenance
-    (URL/hash/time) internal only, not for main tables."""
+    (URL/hash/time) internal only, not for main tables.
+
+    Integrity: content_hash is SHA-256 of the ACTUAL RSS bytes;
+    normalized_hash covers the full normalized representation of
+    every raw source item (all fields), so any source change —
+    including items later filtered out — changes the hash. Fetch
+    failures report fetch_status=error with the exact error type and
+    never fabricate trends or a success status.
+    """
     limit = max(0, min(int(limit), MAX_TRENDS))
+    fetched_at = now_iso()
     try:
         if opener is None:
             req = urllib.request.Request(
                 TRENDS_RSS_URL, headers={"User-Agent": "ARS/1.0"})
             with urllib.request.urlopen(req, timeout=10) as resp:
-                xml_text = resp.read().decode("utf-8", "replace")
+                raw_bytes = resp.read()
         else:
-            xml_text = opener(TRENDS_RSS_URL)
+            opened = opener(TRENDS_RSS_URL)
+            raw_bytes = opened if isinstance(opened, bytes) \
+                else str(opened).encode("utf-8")
+        xml_text = raw_bytes.decode("utf-8", "replace")
         raw = parse_trends_rss(xml_text)
     except Exception as exc:
         return {"status": INSUFFICIENT, "trends": [],
+                "fetch_status": "error",
                 "reason": f"source_unavailable:{type(exc).__name__}",
-                "fetched_at": now_iso()}
-    trends, seen = [], set()
+                "error_type": type(exc).__name__,
+                "error_detail": str(exc)[:300],
+                "fetched_at": fetched_at,
+                "_provenance": {
+                    "source_id": "google_trends_rss",
+                    "source_url": TRENDS_RSS_URL,
+                    "fetch_status": "error",
+                    "error_type": type(exc).__name__,
+                    "content_hash": hashlib.sha256(b"").hexdigest(),
+                    "normalized_hash": canonical_hash([]),
+                    "raw_item_count": 0, "kept_count": 0,
+                    "filtered_count": 0}}
+    trends, seen, filtered = [], set(), 0
     for item in raw:
         norm = normalize_keyword(item["keyword"])
         if norm in seen:
+            filtered += 1
             continue
         seen.add(norm)
         verdict = classify_trend(item["keyword"])
         if not verdict["keep"]:
+            filtered += 1
+            continue
+        if len(trends) >= limit:
+            filtered += 1
             continue
         trends.append({
             "trend_id": new_id("trend"), "keyword": item["keyword"],
             "keyword_normalized": norm,
             "trend_metric": item["trend_metric"],
             "trend_direction": item["trend_direction"],
+            "published_at": item.get("published_at", ""),
             "commercial_relevance": verdict["commercial_relevance"],
             "evidence_status": "VERIFIED" if item["trend_metric"]
             else INSUFFICIENT,
             "filter_reason": verdict["filter_reason"],
             "data_origin": "google_trends_rss"})
-        if len(trends) >= limit:
-            break
     return {"status": "ok" if trends else INSUFFICIENT, "trends": trends,
+            "fetch_status": "ok",
             "reason": "" if trends else "no_commercial_trends_after_filter",
-            "fetched_at": now_iso(),
-            "_provenance": {"source_id": "google_trends_rss",
-                            "source_url": TRENDS_RSS_URL,
-                            "content_hash": canonical_hash(
-                                [t["keyword"] for t in trends])}}
+            "fetched_at": fetched_at,
+            "_raw_items": raw,
+            "_provenance": {
+                "source_id": "google_trends_rss",
+                "source_url": TRENDS_RSS_URL,
+                "fetch_status": "ok",
+                "content_hash": hashlib.sha256(raw_bytes).hexdigest(),
+                "normalized_hash": canonical_hash(raw),
+                "raw_item_count": len(raw),
+                "kept_count": len(trends),
+                "filtered_count": filtered,
+                "fetched_at": fetched_at}}
 
 
 def public_trend_rows(result: dict) -> list[dict]:
@@ -271,6 +321,11 @@ def propose_series(keyword: str) -> list[dict]:
               [f"{keyword} từ A đến Z", f"{keyword} xưa và nay",
                f"{keyword} nhà mình"])
     return [{
+        # Stable deterministic ID per (keyword, title): re-proposing
+        # the same keyword yields the same proposal IDs.
+        "proposal_id": "prop_" + canonical_hash(
+            {"keyword": kw, "title": t})[:16],
+        "keyword_original": keyword, "keyword_normalized": kw,
         "title": t, "target_audience": "[MOCK] khán giả quan tâm văn hóa/đời sống",
         # Series-level viewer pain; each Episode narrows it to one pain.
         "audience_pain": normalize_audience_pain({

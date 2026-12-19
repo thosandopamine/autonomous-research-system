@@ -337,6 +337,15 @@ class PolicyEngine:
                    and r.get("record_type") in _mock_record_types
                    for r in entity_logs))
         mock_reason = "mock_data_blocked:manual_review_only" if mock_data else ""
+        # Pain enforcement (direct, not via optional policy rules):
+        # a Product auto-approves/auto-executes ONLY with consistent
+        # pain_fit >= 70 AND pain_match_status == MATCH read from the
+        # product candidate data / projection. Missing or inconsistent
+        # pain data => UNKNOWN/BLOCKED, never auto.
+        pain_blocked, pain_reason, pain_detail = False, "", {}
+        if entity_type == EntityType.PRODUCT:
+            pain_blocked, pain_reason, pain_detail = \
+                self._pain_gate(snapshot, entity_logs)
         outcomes = []
         for policy in self.list_policies(entity_type.value):
             evaluation = self.evaluate(policy, snapshot)
@@ -344,7 +353,7 @@ class PolicyEngine:
             auth, auth_problem = self._valid_authorization(policy)
             scopes = set(auth["scopes"]) if auth else set()
             base_blocked = (
-                mock_data
+                mock_data or pain_blocked
                 or not policy["enabled"] or policy["mode"] != "live"
                 or auth is None or self.kill_switch_on(entity_type.value)
                 or snapshot.get("data_quality") == "insufficient_data"
@@ -380,6 +389,8 @@ class PolicyEngine:
                               f"approval={snapshot.get('approval_status')})")
             elif auth_problem:
                 reason = auth_problem
+            elif pain_blocked and evaluation["outcome"] == "PASS":
+                reason = pain_reason
             elif mock_reason and evaluation["outcome"] == "PASS":
                 reason = mock_reason
             elif evaluation["outcome"] == "PASS":
@@ -388,7 +399,10 @@ class PolicyEngine:
                                     evaluation, action, decision_log_id,
                                     reason, evidence_ids)
             outcomes.append({"policy_id": policy["policy_id"],
-                             "outcome": evaluation["outcome"],
+                             "outcome": ("UNKNOWN" if pain_blocked
+                                         and evaluation["outcome"] == "PASS"
+                                         else evaluation["outcome"]),
+                             "pain_gate": pain_detail,
                              "rule_results": evaluation["rule_results"],
                              "action": action, "reason": reason,
                              "mode": policy["mode"],
@@ -396,6 +410,53 @@ class PolicyEngine:
         return {"entity_type": entity_type.value, "entity_id": entity_id,
                 "evaluations": outcomes,
                 "snapshot": system.store.get_snapshot(entity_type, entity_id)}
+
+    @staticmethod
+    def _pain_gate(snapshot: dict, entity_logs: list) -> tuple:
+        """(blocked, reason, detail) from consistent product data.
+
+        Sources, in order: latest product_candidate log payload, then
+        snapshot/projection fields when present. Conflicting values
+        between sources block (inconsistent data is not evidence).
+        """
+        candidate = {}
+        for row in entity_logs:
+            if row.get("record_type") == "product_candidate":
+                payload = row.get("payload")
+                if not isinstance(payload, dict):
+                    try:
+                        payload = json.loads(row.get("payload_json") or "{}")
+                    except (ValueError, TypeError):
+                        payload = {}
+                if isinstance(payload.get("candidate"), dict):
+                    candidate = payload["candidate"]
+        detail = {"pain_fit": None, "pain_match_status": None,
+                  "threshold": 70}
+        values = {}
+        for field in ("pain_fit", "pain_match_status"):
+            seen = {str(src[field]) for src in (candidate, snapshot)
+                    if src.get(field) is not None}
+            if len(seen) > 1:
+                detail[field] = sorted(seen)
+                return True, f"pain_data_inconsistent:{field}", detail
+            values[field] = candidate.get(field, snapshot.get(field))
+            detail[field] = values[field]
+        pain_fit, status = values["pain_fit"], values["pain_match_status"]
+        if pain_fit is None or status is None:
+            return True, "pain_data_missing:UNKNOWN_blocked", detail
+        try:
+            fit = float(pain_fit)
+        except (TypeError, ValueError):
+            return True, "pain_fit_invalid:UNKNOWN_blocked", detail
+        if isinstance(pain_fit, bool) or fit != fit or fit in (
+                float("inf"), float("-inf")):
+            return True, "pain_fit_invalid:UNKNOWN_blocked", detail
+        expected = "MATCH" if fit >= 70 else "MISMATCH"
+        if status != expected:
+            return True, "pain_status_inconsistent_with_fit", detail
+        if fit < 70 or status != "MATCH":
+            return True, "pain_mismatch_below_threshold:BLOCKED", detail
+        return False, "", detail
 
     @staticmethod
     def _auto_run(system, entity_type, entity_id, snapshot) -> bool:
