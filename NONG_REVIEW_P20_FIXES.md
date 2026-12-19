@@ -271,3 +271,35 @@ Kết quả: `.venv/bin/python -m pytest -q` → **172 passed, 1 skipped**
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## Vòng sửa: khóa spreadsheet_id cùng grant (Nong P0)
+
+Nong FAIL tiếp vì `spreadsheet_id` còn mutable và metadata cache không
+gắn ID: đổi `adapter.spreadsheet_id` sang Master ID sau `ensure_schema`
+có thể ghi Master trong khi guard thấy title test từ cache. Đã sửa:
+
+- Registry tuple nay là `(allow_master, expected_title, spreadsheet_id)`:
+  đích ghi khóa cùng grant tại constructor. `spreadsheet_id` public là
+  property read-only suy từ registry; gán qua setattr/`object.__setattr__`
+  bị từ chối và ghi nhận tamper, plant `__dict__['spreadsheet_id']` khác
+  registry ID bị `_guard_write()` phát hiện — mọi tamper identity đều
+  fail closed trước mọi transport call/write (`write_calls == 0`).
+- Mọi đường ghi (`append_logs`, `upsert_snapshot`, header writes của
+  `ensure_test_spreadsheet`) truyền đúng spreadsheet_id từ registry,
+  không dùng instance attribute mutable.
+- Metadata/schema/table cache gắn ID đã khóa (`_metadata_id`,
+  `_schema_checked_id`, `_cache_id`), validate khớp registry ID trước
+  khi dùng, mismatch thì refresh/fail closed; metadata trả về mô tả ID
+  khác ID đã khóa bị từ chối. Guard xác minh title thật của chính ID
+  đã khóa, không chỉ title cache.
+- Regression mới (transport phân biệt test-id/Master-id, ghi nhận đích
+  ghi): `test_write_boundary_spreadsheet_id_tamper_cannot_retarget_to_master`
+  (3 cách tamper sau `ensure_schema`; `append_logs` và `upsert_snapshot`
+  đều bị từ chối, 0 write tới Master) và
+  `test_write_boundary_untampered_adapter_writes_only_locked_id`.
+
+Kết quả: `.venv/bin/python -m pytest -q` → **176 passed, 1 skipped**
+(skip = contract Sheets thật, chờ duyệt). Chi tiết: `TEST_OUTPUT_P20.txt`.
+
+Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
+spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.

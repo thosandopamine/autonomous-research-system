@@ -16,15 +16,23 @@ Guardrails:
   expected_title == MASTER_SPREADSHEET_TITLE (ARS_MASTER). Any other
   expected_title is refused at construction, before any transport call,
   and _guard_write re-validates identity + actual title before writing.
-  Identity/grant are locked at construction as an immutable primitive
-  tuple (allow_master, expected_title) in a module-private
+  Identity/grant AND the target spreadsheet_id are locked together at
+  construction as an immutable primitive tuple
+  (allow_master, expected_title, spreadsheet_id) in a module-private
   WeakKeyDictionary registry keyed by the adapter instance -- never in
   an assignable instance attribute, and never as a mutable object.
   adapter._write_identity returns a fresh _WriteIdentity view on every
   read; mutating that view (even via object.__setattr__) cannot reach
-  the registry tuple. Every write path re-reads and re-validates the
-  tuple, so replacing adapter._write_identity or flipping public
-  allow_master/expected_title cannot widen the grant. The v1 test spreadsheet is
+  the registry tuple. spreadsheet_id is a read-only property over the
+  registry; metadata/schema/table caches are tagged with the locked ID
+  and re-validated against it, and the guard verifies the actual title
+  of the locked ID. Every write path re-reads and re-validates the
+  tuple and writes only to the locked ID, so replacing
+  adapter._write_identity, flipping public allow_master/expected_title,
+  or retargeting adapter.spreadsheet_id cannot widen the grant or move
+  the write destination; any such tampering attempt (including a
+  __dict__ plant differing from the registry) fails closed before any
+  transport write. The v1 test spreadsheet is
   never reused or repaired. Automated tests therefore cannot write a
   Master sheet by relabelling expected_title.
 - Schema mismatch (missing/extra tabs, wrong headers) raises
@@ -151,6 +159,7 @@ class _WriteIdentity:
 
     allow_master: bool
     expected_title: str
+    spreadsheet_id: str = ""
 
     @property
     def required_title(self) -> str:
@@ -159,51 +168,111 @@ class _WriteIdentity:
 
     def validate(self) -> None:
         if type(self.allow_master) is not bool or \
-                self.expected_title != self.required_title:
+                self.expected_title != self.required_title or \
+                type(self.spreadsheet_id) is not str or \
+                not self.spreadsheet_id:
             raise StoreError(
                 f"refusing to write: locked write identity "
                 f"(allow_master={self.allow_master!r}, "
-                f"expected_title={self.expected_title!r}) is not a "
+                f"expected_title={self.expected_title!r}, "
+                f"spreadsheet_id={self.spreadsheet_id!r}) is not a "
                 f"canonical grant; required locked title is "
-                f"{self.required_title!r}")
+                f"{self.required_title!r} bound to a locked "
+                "spreadsheet_id")
 
 
 # Module-private write-identity registry (Nong P0): the grant source of
 # truth is NOT an instance attribute and NOT a mutable object. Values are
-# immutable primitive tuples (allow_master: bool, expected_title: str)
-# only, so there is no registered object a caller could obtain and mutate
-# in place. Keyed weakly by adapter instance, so entries vanish with the
-# adapter; nothing assignable on the instance (including _write_identity
-# itself) can replace the registered grant.
+# immutable primitive tuples (allow_master: bool, expected_title: str,
+# spreadsheet_id: str) only, so there is no registered object a caller
+# could obtain and mutate in place, and the write destination is bound
+# to the grant at construction. Keyed weakly by adapter instance, so
+# entries vanish with the adapter; nothing assignable on the instance
+# (including _write_identity or spreadsheet_id itself) can replace the
+# registered grant or retarget writes.
 _WRITE_IDENTITY_REGISTRY: (
-    "weakref.WeakKeyDictionary[GoogleSheetsAdapter, tuple[bool, str]]") = (
-    weakref.WeakKeyDictionary())
+    "weakref.WeakKeyDictionary[GoogleSheetsAdapter, "
+    "tuple[bool, str, str]]") = weakref.WeakKeyDictionary()
 _WRITE_IDENTITY_LOCK = threading.Lock()
+# Adapters on which a locked-identity assignment was attempted. The
+# assignment itself is refused by the property setters; recording the
+# attempt makes every later write fail closed instead of silently
+# proceeding to the locked destination.
+_TAMPERED_ADAPTERS: "weakref.WeakSet[GoogleSheetsAdapter]" = (
+    weakref.WeakSet())
 
 
 def _locked_identity(adapter: "GoogleSheetsAdapter") -> _WriteIdentity:
     """Fresh _WriteIdentity view built from the registry tuple.
 
-    Reads the immutable (allow_master, expected_title) tuple, validates
-    its shape and canonical grant, and returns a NEW view object every
-    call. Fail closed if absent/malformed (e.g. an unregistered copy);
-    never fall back to instance state or a previously returned view.
+    Reads the immutable (allow_master, expected_title, spreadsheet_id)
+    tuple, validates its shape and canonical grant, and returns a NEW
+    view object every call. Fail closed if absent/malformed (e.g. an
+    unregistered copy); never fall back to instance state or a
+    previously returned view.
     """
     with _WRITE_IDENTITY_LOCK:
         registered = _WRITE_IDENTITY_REGISTRY.get(adapter)
     if registered is None:
         raise StoreError(
             "refusing to write: adapter has no registered write identity")
-    if type(registered) is not tuple or len(registered) != 2 or \
+    if type(registered) is not tuple or len(registered) != 3 or \
             type(registered[0]) is not bool or \
-            type(registered[1]) is not str:
+            type(registered[1]) is not str or \
+            type(registered[2]) is not str or not registered[2]:
         raise StoreError(
             "refusing to write: registered write identity is not an "
-            "immutable (bool, str) tuple")
+            "immutable (bool, str, str) tuple")
     identity = _WriteIdentity(allow_master=registered[0],
-                              expected_title=registered[1])
+                              expected_title=registered[1],
+                              spreadsheet_id=registered[2])
     identity.validate()
     return identity
+
+
+def _record_tamper(adapter: "GoogleSheetsAdapter") -> None:
+    with _WRITE_IDENTITY_LOCK:
+        _TAMPERED_ADAPTERS.add(adapter)
+
+
+def _assert_no_tampering(adapter: "GoogleSheetsAdapter",
+                         identity: _WriteIdentity) -> None:
+    """Fail closed on any locked-identity tampering evidence.
+
+    Covers assignment attempts recorded by the property setters and
+    __dict__ plants under the locked names whose values differ from the
+    registry identity. Called by _guard_write before any transport
+    call, so a tampered adapter performs zero transport writes.
+    """
+    with _WRITE_IDENTITY_LOCK:
+        attempted = adapter in _TAMPERED_ADAPTERS
+    if attempted:
+        raise StoreError(
+            "refusing to write: locked write identity tampering was "
+            "attempted on this adapter; construct a new adapter with "
+            "the explicit grant and spreadsheet_id")
+    planted = adapter.__dict__
+    checks = {
+        "spreadsheet_id": identity.spreadsheet_id,
+        "allow_master": identity.allow_master,
+        "expected_title": identity.expected_title,
+    }
+    for name, locked in checks.items():
+        if name in planted and planted[name] != locked:
+            raise StoreError(
+                f"refusing to write: instance __dict__ plants "
+                f"{name}={planted[name]!r} differing from the locked "
+                f"registry value {locked!r}")
+    if "_write_identity" in planted:
+        view = planted["_write_identity"]
+        if not (isinstance(view, _WriteIdentity) and
+                view.allow_master is identity.allow_master and
+                view.expected_title == identity.expected_title and
+                view.spreadsheet_id == identity.spreadsheet_id):
+            raise StoreError(
+                "refusing to write: instance __dict__ plants a "
+                "_write_identity differing from the locked registry "
+                "identity")
 
 
 class GoogleSheetsAdapter:
@@ -214,7 +283,7 @@ class GoogleSheetsAdapter:
     def __init__(self, spreadsheet_id: str, transport: SheetsTransport | None = None,
                  expected_title: str = TEST_SPREADSHEET_TITLE,
                  allow_master: bool = False):
-        if not spreadsheet_id:
+        if type(spreadsheet_id) is not str or not spreadsheet_id:
             raise ValueError("explicit spreadsheet_id is required")
         # Write boundary (Nong FAIL): expected_title is NOT caller-chosen.
         # allow_master=False locks to the test v2 identity; Master requires
@@ -234,18 +303,23 @@ class GoogleSheetsAdapter:
                    f"{TEST_SPREADSHEET_TITLE!r}; Master requires the "
                    "separate explicit grant allow_master=True with "
                    f"expected_title={MASTER_SPREADSHEET_TITLE!r}"))
-        self.spreadsheet_id = spreadsheet_id
         self.transport = transport or CliSheetsTransport()
-        # P0: register identity/grant in the module-private registry NOW,
-        # as an immutable primitive tuple only. It is deliberately NOT
-        # stored on the instance and NOT stored as an object: replacing
-        # adapter._write_identity or mutating a returned view afterwards
-        # cannot affect any write path.
+        # P0: register identity/grant AND target spreadsheet_id in the
+        # module-private registry NOW, as an immutable primitive tuple
+        # only. None of it is stored on the instance or as an object:
+        # replacing adapter._write_identity, flipping the public grant
+        # names, retargeting adapter.spreadsheet_id, or mutating a
+        # returned view afterwards cannot affect any write path.
         with _WRITE_IDENTITY_LOCK:
-            _WRITE_IDENTITY_REGISTRY[self] = (allow_master, expected_title)
+            _WRITE_IDENTITY_REGISTRY[self] = (
+                allow_master, expected_title, spreadsheet_id)
+        # Caches are tagged with the locked spreadsheet_id they were
+        # filled from and re-validated against the registry before use.
         self._metadata: dict | None = None
-        self._schema_checked = False
+        self._metadata_id: str | None = None
+        self._schema_checked_id: str | None = None
         self._cache: dict[str, list[tuple[int, dict]]] = {}
+        self._cache_id: str | None = None
         self.schema_version = SCHEMA_VERSION
 
     # -- locked write identity (read-only views over the registry) ----------
@@ -259,6 +333,7 @@ class GoogleSheetsAdapter:
 
     @_write_identity.setter
     def _write_identity(self, value) -> None:
+        _record_tamper(self)
         raise AttributeError(
             "write identity is registered at construction and cannot be "
             "replaced; create a new adapter with the explicit grant")
@@ -269,6 +344,7 @@ class GoogleSheetsAdapter:
 
     @allow_master.setter
     def allow_master(self, value) -> None:
+        _record_tamper(self)
         raise AttributeError(
             "allow_master is locked at construction; create a new adapter "
             "with the explicit Master grant instead")
@@ -279,21 +355,39 @@ class GoogleSheetsAdapter:
 
     @expected_title.setter
     def expected_title(self, value) -> None:
+        _record_tamper(self)
         raise AttributeError(
             "expected_title is locked at construction; create a new "
             "adapter with the canonical identity instead")
 
     @property
+    def spreadsheet_id(self) -> str:
+        # Locked write destination from the registry tuple. Assigning
+        # to it is refused (and recorded as tampering); planting
+        # __dict__['spreadsheet_id'] cannot shadow this data descriptor
+        # and is detected by _guard_write.
+        return _locked_identity(self).spreadsheet_id
+
+    @spreadsheet_id.setter
+    def spreadsheet_id(self, value) -> None:
+        _record_tamper(self)
+        raise AttributeError(
+            "spreadsheet_id is locked at construction together with "
+            "the write grant; create a new adapter for another "
+            "spreadsheet")
+
+    @property
     def config(self) -> dict:
         # Adapter config/metadata (no credentials, ever). Fresh copy from
         # the locked identity; mutating it cannot affect the grant.
-        return {"spreadsheet_id": self.spreadsheet_id,
+        return {"spreadsheet_id": _locked_identity(self).spreadsheet_id,
                 "expected_title": _locked_identity(self).expected_title,
                 "allow_master": _locked_identity(self).allow_master,
                 "schema_version": self.schema_version}
 
     @config.setter
     def config(self, value) -> None:
+        _record_tamper(self)
         raise AttributeError("config is derived from the locked identity")
 
     # -- metadata / schema / guardrails --------------------------------------
@@ -306,8 +400,23 @@ class GoogleSheetsAdapter:
         return self.metadata().get("spreadsheetUrl", "")
 
     def metadata(self, refresh: bool = False) -> dict:
-        if self._metadata is None or refresh:
-            self._metadata = self.transport.get_spreadsheet(self.spreadsheet_id)
+        # Cache is bound to the locked spreadsheet_id: a cached entry
+        # tagged with (or describing) any other ID is never trusted.
+        locked_id = _locked_identity(self).spreadsheet_id
+        cached_id = (self._metadata.get("spreadsheetId")
+                     if self._metadata is not None else None)
+        if refresh or self._metadata is None or \
+                self._metadata_id != locked_id or \
+                (cached_id is not None and cached_id != locked_id):
+            fetched = self.transport.get_spreadsheet(locked_id)
+            fetched_id = fetched.get("spreadsheetId")
+            if fetched_id is not None and fetched_id != locked_id:
+                raise StoreError(
+                    f"refusing to trust metadata for spreadsheet "
+                    f"{fetched_id!r}: locked spreadsheet_id is "
+                    f"{locked_id!r}")
+            self._metadata = fetched
+            self._metadata_id = locked_id
         return self._metadata
 
     def sheet_titles(self) -> list[str]:
@@ -327,7 +436,8 @@ class GoogleSheetsAdapter:
         """Verify exactly the 4 canonical tabs with canonical headers.
 
         Refuses (never auto-fixes) on any mismatch."""
-        if self._schema_checked:
+        locked_id = _locked_identity(self).spreadsheet_id
+        if self._schema_checked_id == locked_id:
             return
         titles = self.sheet_titles()
         if sorted(titles) != sorted(TABLES):
@@ -336,33 +446,49 @@ class GoogleSheetsAdapter:
                 "Refusing to auto-fix spreadsheet structure.")
         for tab in TABLES:
             values = self.transport.get_values(
-                self.spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
+                locked_id, f"{tab}!A1:{last_column(tab)}1")
             validate_headers(tab, values[0] if values else [])
-        self._schema_checked = True
+        self._schema_checked_id = locked_id
 
-    def _guard_write(self) -> None:
-        # P0: decide ONLY from the registry tuple locked at construction,
-        # re-read and re-validated here. No instance attribute -- public
-        # names, _write_identity itself, or any previously returned view,
-        # however mutated -- is consulted.
+    def _guard_write(self) -> _WriteIdentity:
+        # P0: decide ONLY from the registry tuple locked at construction
+        # (grant + expected title + spreadsheet_id), re-read and
+        # re-validated here. No instance attribute -- public names,
+        # _write_identity itself, spreadsheet_id, or any previously
+        # returned view, however mutated -- is consulted. Tampering
+        # evidence fails closed before any transport call.
         identity = _locked_identity(self)
+        _assert_no_tampering(self, identity)
         # Schema mismatch refuses writes and is never auto-fixed, Master
-        # included.
+        # included. Metadata/title are fetched for the locked ID only.
         self.ensure_schema()
-        if self.title != identity.expected_title:
+        metadata = self.metadata()
+        metadata_id = metadata.get("spreadsheetId")
+        if metadata_id is not None and metadata_id != identity.spreadsheet_id:
             raise StoreError(
-                f"refusing to write spreadsheet titled {self.title!r}: "
-                f"expected locked title {identity.expected_title!r} "
-                "(Master requires a new adapter constructed with "
-                "allow_master=True and "
+                f"refusing to write: metadata describes spreadsheet "
+                f"{metadata_id!r}, locked spreadsheet_id is "
+                f"{identity.spreadsheet_id!r}")
+        actual_title = metadata.get("properties", {}).get("title", "")
+        if actual_title != identity.expected_title:
+            raise StoreError(
+                f"refusing to write spreadsheet {identity.spreadsheet_id!r} "
+                f"titled {actual_title!r}: expected locked title "
+                f"{identity.expected_title!r} (Master requires a new "
+                "adapter constructed with allow_master=True and "
                 f"expected_title={MASTER_SPREADSHEET_TITLE!r})")
+        return identity
 
     # -- table reads (cached; invalidated by own writes) ----------------------
     def _read_table(self, tab: str) -> list[tuple[int, dict]]:
+        locked_id = _locked_identity(self).spreadsheet_id
+        if self._cache_id != locked_id:
+            self._cache.clear()
+            self._cache_id = locked_id
         if tab not in self._cache:
             self.ensure_schema()
             values = self.transport.get_values(
-                self.spreadsheet_id, f"{tab}!A1:{last_column(tab)}")
+                locked_id, f"{tab}!A1:{last_column(tab)}")
             rows = []
             for index, raw in enumerate(values[1:], start=2):
                 if not any(str(c) != "" for c in raw):
@@ -375,8 +501,10 @@ class GoogleSheetsAdapter:
         """Drop caches and metadata so the next read hits Sheets again
         (restart / external-change verification)."""
         self._cache.clear()
+        self._cache_id = None
         self._metadata = None
-        self._schema_checked = False
+        self._metadata_id = None
+        self._schema_checked_id = None
 
     # -- RESEARCH_LOG ----------------------------------------------------------
     def append_logs(self, rows: list[dict]) -> list[str]:
@@ -386,15 +514,15 @@ class GoogleSheetsAdapter:
         internal_dupes = sorted({k for k in keys if keys.count(k) > 1})
         if internal_dupes:
             raise DuplicateDedupeError(internal_dupes)
-        self._guard_write()
+        identity = self._guard_write()
         existing = {r["dedupe_key"] for _, r in self._read_table("RESEARCH_LOG")}
         dupes = [r["dedupe_key"] for r in rows if r["dedupe_key"] in existing]
         if dupes:
             raise DuplicateDedupeError(dupes)
         values = [dict_to_row("RESEARCH_LOG", r) for r in rows]
         self.transport.append_values(
-            self.spreadsheet_id, f"RESEARCH_LOG!A:{last_column('RESEARCH_LOG')}",
-            values)
+            identity.spreadsheet_id,
+            f"RESEARCH_LOG!A:{last_column('RESEARCH_LOG')}", values)
         self._cache.pop("RESEARCH_LOG", None)
         return [r["dedupe_key"] for r in rows]
 
@@ -425,22 +553,22 @@ class GoogleSheetsAdapter:
         return copy.deepcopy([r for _, r in self._read_table(tab)])
 
     def upsert_snapshot(self, tab: str, row: dict) -> None:
-        self._guard_write()
+        identity = self._guard_write()
         values = [dict_to_row(tab, row)]
         # Locate the existing row by the raw id column only: strict decoding
         # of a corrupt snapshot cell must not block rebuilding that snapshot
         # from verified logs (P0.2/P1.3). Reads still decode strictly.
         raw_values = self.transport.get_values(
-            self.spreadsheet_id, f"{tab}!A1:{last_column(tab)}")
+            identity.spreadsheet_id, f"{tab}!A1:{last_column(tab)}")
         for row_number, raw in enumerate(raw_values[1:], start=2):
             if raw and str(raw[0]) == str(row["id"]):
                 self.transport.update_values(
-                    self.spreadsheet_id,
+                    identity.spreadsheet_id,
                     f"{tab}!A{row_number}:{last_column(tab)}{row_number}", values)
                 self._cache.pop(tab, None)
                 return
         self.transport.append_values(
-            self.spreadsheet_id, f"{tab}!A:{last_column(tab)}", values)
+            identity.spreadsheet_id, f"{tab}!A:{last_column(tab)}", values)
         self._cache.pop(tab, None)
 
 
@@ -534,7 +662,8 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
     # identity: test mode only, never a Master grant.
     _identity = _locked_identity(adapter)
     _identity.validate()
-    if _identity.allow_master or _identity.expected_title != title:
+    if _identity.allow_master or _identity.expected_title != title or \
+            _identity.spreadsheet_id != spreadsheet_id:
         raise StoreError(
             "refusing header writes: registered identity is not the "
             "test v2 grant")
@@ -544,18 +673,18 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
         # wrong headers are NOT touched -- ensure_schema below refuses them.
         for tab in TABLES:
             values = transport.get_values(
-                spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
+                _identity.spreadsheet_id, f"{tab}!A1:{last_column(tab)}1")
             if not values or not any(str(c) for c in values[0]):
                 transport.update_values(
-                    spreadsheet_id, f"{tab}!A1:{last_column(tab)}1",
-                    [HEADERS[tab]])
+                    _identity.spreadsheet_id,
+                    f"{tab}!A1:{last_column(tab)}1", [HEADERS[tab]])
     if adapter.title != title:
         raise SchemaMismatchError(
-            f"spreadsheet {spreadsheet_id} is titled {adapter.title!r}, "
+            f"spreadsheet {_identity.spreadsheet_id} is titled {adapter.title!r}, "
             f"expected {title!r}; refusing to use it as the test sheet")
     adapter.ensure_schema()
 
-    info = {"spreadsheet_id": spreadsheet_id, "title": title,
+    info = {"spreadsheet_id": _identity.spreadsheet_id, "title": title,
             "url": adapter.url, "created": created,
             "identity_source": identity_source,
             "schema_version": SCHEMA_VERSION}

@@ -630,7 +630,7 @@ def test_write_boundary_mutated_expected_title_guard_refuses_no_write():
     with pytest.raises(AttributeError, match="locked at construction"):
         adapter.expected_title = "ARS_MASTER"
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
 
@@ -650,7 +650,7 @@ def test_write_boundary_single_attr_mutation_blocked(attr, value):
         object.__setattr__(adapter, attr, value)
     assert adapter.allow_master is False
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
 
@@ -675,7 +675,7 @@ def test_write_boundary_simultaneous_mutation_cannot_bypass_to_master():
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
     assert adapter.config["allow_master"] is False
     assert adapter.config["expected_title"] == TEST_SPREADSHEET_TITLE
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
 
@@ -700,7 +700,7 @@ def test_write_boundary_replacing_write_identity_cannot_bypass(tamper):
     # Registry tuple untouched by every tampering route; the property
     # returns a fresh view, never a stored object.
     registered = _WRITE_IDENTITY_REGISTRY[adapter]
-    assert registered == (False, TEST_SPREADSHEET_TITLE)
+    assert registered == (False, TEST_SPREADSHEET_TITLE, "master-id")
     assert type(registered) is tuple
     view = adapter._write_identity
     assert view.allow_master is False
@@ -709,9 +709,9 @@ def test_write_boundary_replacing_write_identity_cannot_bypass(tamper):
     assert adapter.allow_master is False
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
     log_row = make_log(EntityType.SERIES, "ser_1", "tamper:1").to_row()
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.append_logs([log_row])
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
 
@@ -734,7 +734,7 @@ def test_write_boundary_registry_identity_survives_all_tampering():
         "expected_title": TEST_SPREADSHEET_TITLE,
         "allow_master": False,
         "schema_version": adapter.schema_version}
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
 
@@ -752,7 +752,8 @@ def test_write_boundary_mutating_returned_identity_view_cannot_bypass():
     assert identity.allow_master is True  # the disposable view changed...
     # ...but the registry tuple is intact and a fresh read is the
     # original test grant, a different object from the mutated view.
-    assert _WRITE_IDENTITY_REGISTRY[adapter] == (False, TEST_SPREADSHEET_TITLE)
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == \
+        (False, TEST_SPREADSHEET_TITLE, "master-id")
     fresh = adapter._write_identity
     assert fresh is not identity
     assert fresh.allow_master is False
@@ -760,12 +761,88 @@ def test_write_boundary_mutating_returned_identity_view_cannot_bypass():
     assert adapter.allow_master is False
     assert adapter.expected_title == TEST_SPREADSHEET_TITLE
     log_row = make_log(EntityType.SERIES, "ser_1", "view-tamper:1").to_row()
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.append_logs([log_row])
-    with pytest.raises(Exception, match="locked title"):
+    with pytest.raises(Exception, match="tampering|__dict__ plants|locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
-    assert _WRITE_IDENTITY_REGISTRY[adapter] == (False, TEST_SPREADSHEET_TITLE)
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == \
+        (False, TEST_SPREADSHEET_TITLE, "master-id")
+
+
+class MultiIdTransport(TrackingTransport):
+    """Distinguishes spreadsheets by ID: test-id is the test v2 sheet,
+    master-id is a schema-valid ARS_MASTER. Records write targets."""
+
+    TITLES = {"test-id": TEST_SPREADSHEET_TITLE, "master-id": "ARS_MASTER"}
+
+    def __init__(self):
+        super().__init__(title=TEST_SPREADSHEET_TITLE)
+        self.write_targets = []
+
+    def get_spreadsheet(self, spreadsheet_id):
+        self.calls += 1
+        result = FakeTransport.get_spreadsheet(self, spreadsheet_id)
+        result["properties"]["title"] = self.TITLES[spreadsheet_id]
+        return result
+
+    def append_values(self, spreadsheet_id, range_a1, values):
+        self.write_targets.append(spreadsheet_id)
+        return super().append_values(spreadsheet_id, range_a1, values)
+
+    def update_values(self, spreadsheet_id, range_a1, values):
+        self.write_targets.append(spreadsheet_id)
+        return super().update_values(spreadsheet_id, range_a1, values)
+
+
+@pytest.mark.parametrize("tamper", ["setattr", "object_setattr", "dict_plant"])
+def test_write_boundary_spreadsheet_id_tamper_cannot_retarget_to_master(
+        tamper):
+    # Nong P0: spreadsheet_id was mutable and the metadata cache was not
+    # bound to an ID, so retargeting adapter.spreadsheet_id to the Master
+    # ID after ensure_schema could write Master while the guard saw the
+    # cached test title. The ID is now locked in the registry tuple with
+    # the grant; tampering fails closed before any transport write.
+    transport = MultiIdTransport()
+    adapter = GoogleSheetsAdapter("test-id", transport=transport)
+    adapter.ensure_schema()  # metadata/schema caches filled for test-id
+    assert adapter.title == TEST_SPREADSHEET_TITLE
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == \
+        (False, TEST_SPREADSHEET_TITLE, "test-id")
+    if tamper == "setattr":
+        with pytest.raises(AttributeError, match="locked at construction"):
+            adapter.spreadsheet_id = "master-id"
+    elif tamper == "object_setattr":
+        with pytest.raises(AttributeError, match="locked at construction"):
+            object.__setattr__(adapter, "spreadsheet_id", "master-id")
+    else:
+        adapter.__dict__["spreadsheet_id"] = "master-id"
+    # Property still reports the locked ID; registry untouched.
+    assert adapter.spreadsheet_id == "test-id"
+    assert adapter.config["spreadsheet_id"] == "test-id"
+    assert _WRITE_IDENTITY_REGISTRY[adapter] == \
+        (False, TEST_SPREADSHEET_TITLE, "test-id")
+    log_row = make_log(EntityType.SERIES, "ser_1", "retarget:1").to_row()
+    with pytest.raises(Exception, match="tampering|__dict__ plants"):
+        adapter.append_logs([log_row])
+    with pytest.raises(Exception, match="tampering|__dict__ plants"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+    assert transport.write_targets == []  # never Master, never anywhere
+
+
+def test_write_boundary_untampered_adapter_writes_only_locked_id():
+    transport = MultiIdTransport()
+    adapter = GoogleSheetsAdapter("test-id", transport=transport)
+    adapter.ensure_schema()
+    log_row = make_log(EntityType.SERIES, "ser_1", "locked:1").to_row()
+    adapter.append_logs([log_row])
+    adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_targets == ["test-id", "test-id"]
+    # Metadata cache is tagged with the locked ID and describes it.
+    assert adapter._metadata_id == "test-id"
+    assert adapter.metadata()["spreadsheetId"] == "test-id"
+    assert adapter._schema_checked_id == "test-id"
 
 
 def test_write_boundary_ensure_test_spreadsheet_refuses_master_title(

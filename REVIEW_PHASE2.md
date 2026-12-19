@@ -259,3 +259,20 @@ mới sửa cả hai field trên view trả về: ghi bị từ chối,
 
 Test: 172 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
 đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
+
+### Re-review: khóa spreadsheet_id cùng grant
+
+Nong FAIL tiếp vì `spreadsheet_id` mutable + metadata cache không gắn
+ID cho phép retarget sang Master ID sau `ensure_schema` trong khi guard
+thấy title test từ cache. Đã khóa `spreadsheet_id` vào registry tuple
+`(allow_master, expected_title, spreadsheet_id)` tại constructor;
+`spreadsheet_id` là property read-only, tamper setattr/object.__setattr__/
+__dict__ plant đều fail closed trước transport write. Metadata/schema/
+table cache gắn ID đã khóa và validate trước khi dùng; guard xác minh
+title thật của ID đã khóa; mọi đường ghi truyền ID từ registry.
+Regression mới với transport phân biệt test/Master ID chứng minh tamper
+sau `ensure_schema` bị từ chối cả append/upsert, 0 write tới Master;
+adapter không tamper chỉ ghi đúng ID đã khóa.
+
+Test: 176 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
+đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
