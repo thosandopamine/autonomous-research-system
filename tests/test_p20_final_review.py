@@ -981,3 +981,73 @@ def test_p03_duplicate_group_schema_invalid_member_quarantined_audited(
     assert quarantined["group:mixed:clean"] == "duplicate_seq"
     assert "duplicate_seq" in quarantined["group:mixed:broken"]
     assert "invalid_schema" in quarantined["group:mixed:broken"]
+
+
+# -- Nong P0: fresh metadata must carry exact locked spreadsheetId ------------
+class BadMetadataIdTransport(CountingTransport):
+    """Title/schema look perfect; only spreadsheetId is missing/wrong."""
+
+    def __init__(self, mode, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mode = mode
+        self.write_targets = []
+
+    def get_spreadsheet(self, spreadsheet_id):
+        metadata = super().get_spreadsheet(spreadsheet_id)
+        if self.mode == "missing":
+            metadata.pop("spreadsheetId", None)
+        elif self.mode == "wrong":
+            metadata["spreadsheetId"] = "some-other-id"
+        elif self.mode == "non_str":
+            metadata["spreadsheetId"] = 12345
+        return metadata
+
+    def append_values(self, spreadsheet_id, *args, **kwargs):
+        self.write_targets.append(spreadsheet_id)
+        return super().append_values(spreadsheet_id, *args, **kwargs)
+
+    def update_values(self, spreadsheet_id, *args, **kwargs):
+        self.write_targets.append(spreadsheet_id)
+        return super().update_values(spreadsheet_id, *args, **kwargs)
+
+    def batch_update(self, spreadsheet_id, *args, **kwargs):
+        self.write_targets.append(spreadsheet_id)
+        return super().batch_update(spreadsheet_id, *args, **kwargs)
+
+    def find_spreadsheet_by_title(self, title):
+        return {"id": "test-id"}
+
+
+@pytest.mark.parametrize("mode", ["missing", "wrong", "non_str"])
+def test_write_boundary_metadata_without_exact_spreadsheet_id_refused(mode):
+    # Nong P0: metadata with the test title and valid schema but no exact
+    # string spreadsheetId == locked ID must never authorize a write.
+    transport = BadMetadataIdTransport(mode)  # default title = test v2
+    adapter = GoogleSheetsAdapter("test-id", transport=transport)
+    log_row = make_log(EntityType.SERIES, "ser_1", f"bad-meta-id:{mode}").to_row()
+    with pytest.raises(Exception, match="spreadsheetId"):
+        adapter.append_logs([log_row])
+    with pytest.raises(Exception, match="spreadsheetId"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+    assert transport.write_targets == []
+
+
+@pytest.mark.parametrize("mode", ["missing", "wrong", "non_str"])
+def test_write_boundary_ensure_test_spreadsheet_bad_metadata_id_no_header_write(
+        tmp_path, mode):
+    transport = BadMetadataIdTransport(mode)
+    # Empty header rows: header-init would write if verification passed.
+    transport.tabs = {t: [] for t in transport.tabs}
+    with pytest.raises(Exception, match="spreadsheetId"):
+        ensure_test_spreadsheet(transport, tmp_path / "cfg.json")
+    assert transport.write_calls == 0
+    assert transport.write_targets == []
+
+
+def test_write_boundary_exact_spreadsheet_id_metadata_still_writes():
+    transport = CountingTransport()  # metadata spreadsheetId == locked ID
+    adapter = GoogleSheetsAdapter("test-id", transport=transport)
+    adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert adapter.get_snapshot("SERIES", "ser_1")["title"] == "T"
+    assert transport.write_calls > 0

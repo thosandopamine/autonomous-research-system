@@ -338,3 +338,17 @@ Kết quả: `.venv/bin/python -m pytest -q` → **179 passed, 1 skipped**
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## Vòng sửa P0 metadata thiếu spreadsheetId (2026-12-19)
+
+- `_fetch_metadata_fresh()` bắt buộc `fetched["spreadsheetId"]` là `str`
+  đúng bằng locked spreadsheet_id; thiếu/sai kiểu/khác ID đều fail closed
+  trước khi title được dùng cấp quyền ghi. Áp dụng cho `_guard_write`
+  (append_logs/upsert_snapshot), `ensure_test_spreadsheet` và mọi đường
+  xác minh trước ghi header; spreadsheet mới tạo không ghi header/filter
+  trước khi metadata tươi được xác minh ID + title.
+- Regression test: metadata thiếu/sai/không-phải-string spreadsheetId với
+  title test + schema hợp lệ → append/upsert bị từ chối, write_calls == 0;
+  ensure_test_spreadsheet không ghi header; metadata đúng ID vẫn ghi được.
+- Toàn bộ: **186 passed, 1 skipped** (skip = contract Sheets thật chờ
+  Gate A). Gate A vẫn đóng, chưa ghi Sheets thật, chưa đụng Master.

@@ -418,11 +418,12 @@ class GoogleSheetsAdapter:
                 "refusing to trust non-dict spreadsheet metadata for "
                 f"locked spreadsheet_id {locked_id!r}")
         fetched_id = fetched.get("spreadsheetId")
-        if fetched_id is not None and fetched_id != locked_id:
+        if not isinstance(fetched_id, str) or fetched_id != locked_id:
             raise StoreError(
                 f"refusing to trust metadata for spreadsheet "
                 f"{fetched_id!r}: locked spreadsheet_id is "
-                f"{locked_id!r}")
+                f"{locked_id!r}; metadata must carry a string "
+                "spreadsheetId exactly equal to the locked ID")
         self._metadata = copy.deepcopy(fetched)
         self._metadata_id = locked_id
         return copy.deepcopy(fetched)
@@ -439,7 +440,7 @@ class GoogleSheetsAdapter:
                      if isinstance(cached, dict) else None)
         if refresh or not isinstance(cached, dict) or \
                 self._metadata_id != locked_id or \
-                (cached_id is not None and cached_id != locked_id):
+                cached_id != locked_id:
             return self._fetch_metadata_fresh(locked_id)
         return copy.deepcopy(cached)
 
@@ -646,22 +647,15 @@ def _create_test_spreadsheet(transport: SheetsTransport, title: str) -> dict:
         ],
     }
     created = transport.create_spreadsheet(body)
-    spreadsheet_id = created["spreadsheetId"]
-    for tab in TABLES:
-        transport.update_values(
-            spreadsheet_id, f"{tab}!A1:{last_column(tab)}1", [HEADERS[tab]])
-    # Basic filters on the header row of each tab.
-    sheet_ids = {s["properties"]["title"]: s["properties"]["sheetId"]
-                 for s in created.get("sheets", [])}
-    requests = []
-    for tab in TABLES:
-        if tab in sheet_ids:
-            requests.append({"setBasicFilter": {"filter": {"range": {
-                "sheetId": sheet_ids[tab], "startRowIndex": 0,
-                "startColumnIndex": 0,
-                "endColumnIndex": len(HEADERS[tab])}}}})
-    if requests:
-        transport.batch_update(spreadsheet_id, requests)
+    # No header/filter writes here: the caller must first verify fresh
+    # metadata (string spreadsheetId exactly equal to the locked ID and
+    # canonical test title) before any write to the new spreadsheet.
+    if not isinstance(created, dict) or \
+            not isinstance(created.get("spreadsheetId"), str) or \
+            not created["spreadsheetId"]:
+        raise StoreError(
+            "refusing to use created spreadsheet without a string "
+            "spreadsheetId")
     return created
 
 
@@ -750,6 +744,23 @@ def ensure_test_spreadsheet(transport: SheetsTransport | None = None,
         raise SchemaMismatchError(
             f"spreadsheet {_identity.spreadsheet_id} is titled {fresh_title!r}, "
             f"expected {title!r}; refusing to use it as the test sheet")
+    if created:
+        # Basic filters, only after fresh metadata ID/title verification.
+        sheet_ids = {}
+        for sheet in fresh.get("sheets", []):
+            properties = sheet.get("properties", {}) \
+                if isinstance(sheet, dict) else {}
+            if isinstance(properties, dict) and \
+                    properties.get("title") in TABLES and \
+                    isinstance(properties.get("sheetId"), int):
+                sheet_ids[properties["title"]] = properties["sheetId"]
+        requests = [{"setBasicFilter": {"filter": {"range": {
+            "sheetId": sheet_ids[tab], "startRowIndex": 0,
+            "startColumnIndex": 0,
+            "endColumnIndex": len(HEADERS[tab])}}}}
+            for tab in TABLES if tab in sheet_ids]
+        if requests:
+            transport.batch_update(_identity.spreadsheet_id, requests)
     adapter._validate_schema_fresh(
         _identity, adapter._fetch_metadata_fresh(_identity.spreadsheet_id))
 

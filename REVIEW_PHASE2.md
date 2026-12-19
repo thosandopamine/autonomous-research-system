@@ -294,3 +294,11 @@ không bỏ qua được fresh header check, và adapter sạch test-id vẫn gh
 
 Test: 179 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
 đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
+
+## Cập nhật 2026-12-19 — P0 metadata spreadsheetId
+
+`_fetch_metadata_fresh()` yêu cầu metadata tươi mang `spreadsheetId`
+kiểu string đúng bằng locked ID, fail closed nếu thiếu/sai kiểu/khác ID,
+trên mọi đường ghi và ghi header. Regression tests bao phủ
+missing/wrong/non-string cho adapter và ensure_test_spreadsheet.
+Kết quả: **186 passed, 1 skipped**. Gate A vẫn đóng chờ Nong review lại.
