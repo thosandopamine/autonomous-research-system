@@ -11,6 +11,7 @@ import hmac
 import html
 import os
 import secrets
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from .backup import BackupError, BackupService
 from .engine import ResearchSystem, WorkflowBlocked
 from .export_service import ExportService
 from .github_integration import GitHubError, GitHubIntegration
+from .repo_task_store import RepoTaskStore
 from .models import EntityType
 from .modules import PermissionDenied
 
@@ -39,6 +41,7 @@ owner_auth = OwnerAuth(DB_PATH)
 connections = ConnectionCenter(DB_PATH)
 connections.seed_sources()
 github = GitHubIntegration(DB_PATH)
+repo_tasks = RepoTaskStore(DB_PATH)
 
 
 @asynccontextmanager
@@ -85,7 +88,7 @@ a.btn{display:inline-block;background:#8cc8ff;color:#fff;border-radius:16px;padd
 NAV = [("/", "Tổng quan"), ("/trends", "Trends"), ("/series", "Series"), ("/episodes", "Episodes"),
        ("/characters", "Characters"), ("/products", "Products"), ("/content", "Content"), ("/approvals", "Approval Center"),
        ("/automation", "Automation"), ("/connections", "Connection Center"),
-       ("/sources", "Source Registry"), ("/github", "GitHub / Agents"),
+       ("/sources", "Source Registry"), ("/github", "GitHub / Agents"), ("/repo-tasks", "Repo Research Tasks"),
        ("/export", "Export Center"),
        ("/monitor", "System Monitor / Backup")]
 
@@ -840,6 +843,63 @@ def monitor(request: Request):
     return page("System Monitor / Backup", body, "/monitor")
 
 
+@app.get("/repo-tasks", response_class=HTMLResponse)
+def repo_tasks_page():
+    rows = repo_tasks.list()
+    body = ("<p class='muted'>Task và kết quả được lưu trên GitHub; "
+            "SQLite chỉ giữ task ID để Muse đồng bộ về app. Browser chỉ là điểm gọi ChatGPT.</p>")
+    if not rows:
+        body += "<div class='card muted'>Chưa có task thực tế.</div>"
+    for row in rows:
+        body += (f"<div class='card'><b>{esc(row['keyword'])}</b><br>"
+                 f"<span class='muted'>{esc(row['task_id'])} · {esc(row['status'])}</span><br>"
+                 f"<a href='/repo-tasks/{esc(row['task_id'])}'>Mở task</a> · "
+                 f"<a href='{esc(row['issue_url'])}' target='_blank' rel='noopener'>GitHub issue</a></div>")
+    return page("Repo Research Tasks", body, "/repo-tasks")
+
+
+@app.get("/repo-tasks/{task_id}", response_class=HTMLResponse)
+def repo_task_detail(task_id: str):
+    row = repo_tasks.get(task_id)
+    if not row:
+        return page("Không tìm thấy task", "<div class='card'>Task ID không tồn tại trong registry.</div>", "/repo-tasks")
+    prompt = ("Hãy xử lý nhiệm vụ nghiên cứu trong GitHub issue này: " + row["issue_url"] +
+              ". Đọc toàn bộ task payload trong issue. Dùng nguồn thực có thể kiểm chứng; "
+              "không tạo dữ liệu mẫu, không bịa nguồn, không dùng dữ liệu cá nhân. "
+              "Ghi kết quả vào comment của chính issue theo đúng RESULT COMMENT CONTRACT trong issue, "
+              "giữ nguyên task_id và trạng thái thực tế. Nếu không thể truy cập repo hoặc ghi comment, "
+              "trả MODEL_UNAVAILABLE/INCOMPLETE, không tuyên bố đã hoàn thành.")
+    chat_url = "https://chatgpt.com/?q=" + quote(prompt, safe="")
+    result_html = ""
+    if row.get("result"):
+        result_html = "<h3>Kết quả Muse nhận được</h3><pre>" + esc(json.dumps(row["result"], ensure_ascii=False, indent=2)) + "</pre>"
+    body = (f"<div class='card'><b>Task:</b> {esc(row['keyword'])}<br>"
+            f"<b>ID:</b> {esc(task_id)}<br><b>Trạng thái:</b> {esc(row['status'])}<br>"
+            f"<a class='btn' href='{esc(chat_url)}' target='_blank' rel='noopener'>Gọi ChatGPT một lần</a> "
+            f"<a class='btn' href='{esc(row['issue_url'])}' target='_blank' rel='noopener'>Mở GitHub task</a> "
+            f"<form method='post' action='/repo-tasks/{esc(task_id)}/refresh' style='display:inline'>"
+            "<button class='soft'>Muse kiểm tra kết quả mới</button></form></div>"
+            "<p class='muted'>Sau khi ChatGPT ghi comment lên GitHub, bấm Muse kiểm tra kết quả mới. "
+            "Không cần giữ tab ChatGPT mở.</p>" + result_html)
+    return page("Research Task", body, "/repo-tasks")
+
+
+@app.post("/repo-tasks/{task_id}/refresh")
+def refresh_repo_task(request: Request, task_id: str, csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    row = repo_tasks.get(task_id)
+    if not row:
+        return page("Không tìm thấy task", "<div class='card'>Task ID không tồn tại.</div>", "/repo-tasks")
+    try:
+        result = github.fetch_research_result(int(row["issue_number"]), task_id)
+        repo_tasks.update_result(task_id, result)
+    except GitHubError as exc:
+        return page("Chưa đọc được kết quả", f"<div class='card'>{esc(exc)}</div>", "/repo-tasks")
+    return RedirectResponse(f"/repo-tasks/{quote(task_id, safe='')}", status_code=303)
+
+
 @app.post("/keyword")
 def start_keyword(request: Request, keyword: str = Form(...),
                   csrf_token: str = Form("")):
@@ -847,10 +907,11 @@ def start_keyword(request: Request, keyword: str = Form(...),
     if err:
         return err
     try:
-        system.start_from_keyword(keyword)
-    except ValueError as exc:
-        return page("Không bắt đầu được", f"<div class='card'>{esc(exc)}</div>")
-    return RedirectResponse("/approvals", status_code=303)
+        task = github.create_research_task(keyword)
+        repo_tasks.save(task)
+    except (ValueError, GitHubError) as exc:
+        return page("Không giao được task", f"<div class='card'>{esc(exc)}</div>", "/")
+    return RedirectResponse(f"/repo-tasks/{quote(task['task_id'], safe='')}", status_code=303)
 
 
 @app.post("/run/{entity_type}/{entity_id}")
