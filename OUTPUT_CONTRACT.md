@@ -78,3 +78,7 @@ văn hóa Tết. Provenance RSS lưu bền vững ở `trend_evidence` (nội b�
 - Pain enforcement trực tiếp trong `PolicyEngine.evaluate_and_act`: Product chỉ auto khi `pain_fit >= 70` và `pain_match_status == MATCH` nhất quán từ candidate/projection; thiếu/không đạt/không nhất quán → UNKNOWN/BLOCKED, không auto.
 - Series proposal có `proposal_id` ổn định; chọn từng proposal ghi DECISION, entity cập nhật từ đúng proposal đã chọn, Episode phát triển từ proposal đó.
 - RSS integrity: `content_hash` = SHA-256 nội dung RSS thực tế, `normalized_hash` phủ toàn bộ trường nguồn đã chuẩn hóa (kể cả mục bị lọc), `fetch_status`/`error_type` chính xác khi lỗi.
+
+## Fix Pack 3 (Nong)
+- Vault fail-closed: thư mục vault phải là thư mục thật (không symlink), chmod 0700 bắt buộc thành công và kiểm tra mode thực tế đúng 0700 + đúng chủ sở hữu, không đảm bảo thì từ chối khởi tạo. Key file phải là file thường (không symlink), chmod/fchmod 0600 bắt buộc và kiểm tra mode thực tế đúng 0600; lỗi chmod ở bất kỳ bước nào đều từ chối, không bỏ qua.
+- `pain_fit` miền hợp lệ duy nhất: số int/float hữu hạn trong [0, 100]. Ngoài miền, NaN/Infinity, boolean, chuỗi hay kiểu khác → `UNKNOWN`/BLOCKED, Win Score `INCOMPLETE`, không auto; thiếu hẳn → `INSUFFICIENT_DATA`.

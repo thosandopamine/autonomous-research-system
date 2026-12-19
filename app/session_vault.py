@@ -76,23 +76,55 @@ class _Cipher:
     new writes are always v2 Fernet tokens.
     """
 
+    @staticmethod
+    def _secure_dir(path: Path) -> None:
+        """Fail closed: vault dir must be a real (non-symlink) dir
+        owned by us with mode exactly 0700 after chmod."""
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            path.mkdir(parents=True)
+            st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise VaultError("vault directory is not a real directory")
+        try:
+            os.chmod(path, 0o700)
+        except OSError as exc:
+            raise VaultError(
+                "vault directory permissions cannot be secured") from exc
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise VaultError("vault directory changed during setup")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            raise VaultError("vault directory permissions too open")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise VaultError("vault directory not owned by current user")
+
+    @staticmethod
+    def _secure_key_file(path: Path) -> None:
+        """Fail closed: key must be a real regular file, mode 0600."""
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise VaultError("vault key is not a regular file")
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            raise VaultError(
+                "vault key permissions cannot be secured") from exc
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise VaultError("vault key changed during setup")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            raise VaultError("vault key file permissions too open")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise VaultError("vault key not owned by current user")
+
     def __init__(self, key_path: Path):
         self.key_path = Path(key_path)
-        self.key_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.key_path.parent, 0o700)
-        except OSError:
-            pass
-        if self.key_path.exists():
+        self._secure_dir(self.key_path.parent)
+        if self.key_path.is_symlink() or self.key_path.exists():
+            self._secure_key_file(self.key_path)
             raw = self.key_path.read_bytes().strip()
-            # Tighten permissions on an existing key file, fail if the
-            # file is group/world-readable and cannot be tightened.
-            try:
-                os.chmod(self.key_path, 0o600)
-            except OSError as exc:
-                raise VaultError("vault key permissions cannot be secured") from exc
-            if stat.S_IMODE(self.key_path.stat().st_mode) & 0o077:
-                raise VaultError("vault key file permissions too open")
             try:
                 self._fernet = Fernet(raw)
                 self._legacy_key = None
@@ -108,13 +140,19 @@ class _Cipher:
                              hashlib.sha256).digest()))
         else:
             key = Fernet.generate_key()
-            fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                         0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(self.key_path, flags, 0o600)
             try:
                 os.write(fd, key)
+                os.fchmod(fd, 0o600)
+                if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                    raise VaultError("vault key file permissions too open")
+                os.fsync(fd)
             finally:
                 os.close(fd)
-            os.chmod(self.key_path, 0o600)
+            self._secure_key_file(self.key_path)
             self._fernet = Fernet(key)
             self._legacy_key = None
 

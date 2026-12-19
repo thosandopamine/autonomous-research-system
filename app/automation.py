@@ -9,6 +9,7 @@ automation DECISION (actor_type=automation) via ApprovalService.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -444,12 +445,11 @@ class PolicyEngine:
         pain_fit, status = values["pain_fit"], values["pain_match_status"]
         if pain_fit is None or status is None:
             return True, "pain_data_missing:UNKNOWN_blocked", detail
-        try:
-            fit = float(pain_fit)
-        except (TypeError, ValueError):
+        if isinstance(pain_fit, bool) or not isinstance(
+                pain_fit, (int, float)):
             return True, "pain_fit_invalid:UNKNOWN_blocked", detail
-        if isinstance(pain_fit, bool) or fit != fit or fit in (
-                float("inf"), float("-inf")):
+        fit = float(pain_fit)
+        if not math.isfinite(fit) or not 0 <= fit <= 100:
             return True, "pain_fit_invalid:UNKNOWN_blocked", detail
         expected = "MATCH" if fit >= 70 else "MISMATCH"
         if status != expected:

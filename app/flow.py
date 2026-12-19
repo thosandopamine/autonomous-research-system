@@ -7,6 +7,7 @@ Research proposals are MOCK until Phase 3/4, except Google Trends RSS
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 import urllib.request
@@ -50,10 +51,23 @@ def normalize_audience_pain(raw: dict | None,
     return out
 
 
+def valid_pain_fit(pain_fit) -> float | None:
+    """pain_fit domain: finite int/float in [0, 100], never bool/str."""
+    if isinstance(pain_fit, bool) or not isinstance(pain_fit, (int, float)):
+        return None
+    value = float(pain_fit)
+    if not math.isfinite(value) or not 0 <= value <= 100:
+        return None
+    return value
+
+
 def pain_match_status(pain_fit) -> str:
     if pain_fit is None:
         return INSUFFICIENT
-    return "MATCH" if float(pain_fit) >= PAIN_FIT_THRESHOLD else "MISMATCH"
+    value = valid_pain_fit(pain_fit)
+    if value is None:
+        return "UNKNOWN"
+    return "MATCH" if value >= PAIN_FIT_THRESHOLD else "MISMATCH"
 
 _CULTURAL = ("tết", "tet", "trung thu", "noel", "giáng sinh", "lễ hội",
              "phong tục", "văn hóa", "truyền thống", "rằm", "giỗ tổ")
@@ -247,7 +261,9 @@ def product_metrics(raw: dict) -> dict:
     price, rate = raw.get("price"), raw.get("commission_rate")
     fields = ["price", "commission_rate", "purchase_count", "rating",
               "review_count", "shop", "episode_fit", "pain_fit"]
-    present = [f for f in fields if raw.get(f) is not None]
+    pain_fit = valid_pain_fit(raw.get("pain_fit"))
+    present = [f for f in fields if raw.get(f) is not None
+               and (f != "pain_fit" or pain_fit is not None)]
     return {
         "name": raw.get("name", ""), "image": raw.get("image"),
         "price": price, "currency": raw.get("currency", "VND"),
@@ -259,7 +275,7 @@ def product_metrics(raw: dict) -> dict:
         "rating": raw.get("rating"), "review_count": raw.get("review_count"),
         "shop": raw.get("shop"), "episode_fit": raw.get("episode_fit"),
         # Winning product must match the Episode's main viewer pain.
-        "pain_fit": raw.get("pain_fit"),
+        "pain_fit": pain_fit,
         "addressed_pain": raw.get("addressed_pain"),
         "pain_match_status": pain_match_status(raw.get("pain_fit")),
         "pain_match_reason": raw.get("pain_match_reason"),
@@ -279,8 +295,9 @@ def score_product(metrics: dict) -> dict:
         scored = compute_win_score({})
         scored["missing_components"] = list(WIN_WEIGHTS)
         scored["mock_guard"] = "mock_data_never_auto_eligible"
-        scored["pain_match_status"] = pain_match_status(
-            metrics.get("pain_fit"))
+        scored["pain_match_status"] = (
+            "UNKNOWN" if metrics.get("pain_match_status") == "UNKNOWN"
+            else pain_match_status(metrics.get("pain_fit")))
         return scored
     def scaled(value, cap):
         return None if value is None else min(100.0, 100 * value / cap)
@@ -299,6 +316,8 @@ def score_product(metrics: dict) -> dict:
     # Pain gate: no pain_fit data, or product does not solve the
     # Episode's main viewer pain -> never a winning/auto product.
     status = pain_match_status(metrics.get("pain_fit"))
+    if status == INSUFFICIENT and metrics.get("pain_match_status") == "UNKNOWN":
+        status = "UNKNOWN"  # invalid value was normalized to None upstream
     scored["pain_match_status"] = status
     if status != "MATCH":
         scored["win_score"] = None
@@ -309,6 +328,7 @@ def score_product(metrics: dict) -> dict:
                 *scored["missing_components"], "pain_fit"]
         scored["pain_guard"] = (
             "pain_fit_missing" if status == INSUFFICIENT
+            else "pain_fit_invalid:UNKNOWN_blocked" if status == "UNKNOWN"
             else "pain_mismatch_below_threshold")
     return scored
 
