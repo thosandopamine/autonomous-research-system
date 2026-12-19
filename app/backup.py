@@ -1,0 +1,190 @@
+"""Backup / restore for the SQLite business database (Architecture Freeze).
+
+Online Backup API -> temp file -> atomic rename, manifest with SHA-256 /
+schema / app version / integrity. Restore verifies everything on a copy
+first, rebuilds projections from verified logs, and only then swaps the
+DB, keeping the old DB for rollback. Backups live inside the app data
+dir (independent of the DB file) so sharing = taking the app.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+from pathlib import Path
+
+from .models import new_id, now_iso
+from .sqlite_storage import APP_VERSION, SCHEMA_CHECKSUM, SCHEMA_VERSION
+
+
+class BackupError(Exception):
+    pass
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class BackupService:
+    def __init__(self, db_path: str | Path, backup_dir: str | Path | None = None,
+                 keep: int = 10):
+        self.db_path = Path(db_path)
+        self.backup_dir = Path(backup_dir) if backup_dir else \
+            self.db_path.parent / "backups"
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        self.keep = keep
+
+    def backup(self) -> dict:
+        snapshot_id = new_id("snap")
+        stamp = now_iso().replace(":", "").replace("-", "")[:15]
+        final = self.backup_dir / f"backup-{stamp}-{snapshot_id}.sqlite3"
+        tmp = final.with_suffix(".tmp")
+        src = sqlite3.connect(self.db_path)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst)  # Online Backup API, consistent snapshot
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        integrity = self._integrity(tmp)
+        manifest = {
+            "snapshot_id": snapshot_id, "schema_version": SCHEMA_VERSION,
+            "schema_checksum": SCHEMA_CHECKSUM, "app_version": APP_VERSION,
+            "created_at": now_iso(), "size_bytes": tmp.stat().st_size,
+            "sha256": _sha256(tmp), "integrity": integrity,
+            "counts": self._counts(tmp),
+        }
+        os.replace(tmp, final)  # atomic rename
+        manifest_path = final.with_suffix(".manifest.json")
+        manifest_tmp = manifest_path.with_suffix(".tmp")
+        manifest_tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+        os.replace(manifest_tmp, manifest_path)
+        self._prune()
+        return {**manifest, "path": str(final),
+                "manifest_path": str(manifest_path)}
+
+    def list_backups(self) -> list[dict]:
+        out = []
+        for manifest_path in sorted(self.backup_dir.glob("*.manifest.json"),
+                                    reverse=True):
+            try:
+                data = json.loads(manifest_path.read_text())
+            except (ValueError, OSError):
+                continue
+            db_file = manifest_path.with_suffix("").with_suffix(".sqlite3")
+            out.append({**data, "path": str(db_file),
+                        "manifest_path": str(manifest_path)})
+        return out
+
+    def _prune(self):
+        backups = self.list_backups()
+        for old in backups[self.keep:]:
+            Path(old["path"]).unlink(missing_ok=True)
+            Path(old["manifest_path"]).unlink(missing_ok=True)
+
+    @staticmethod
+    def _integrity(path: Path) -> str:
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _counts(path: Path) -> dict:
+        conn = sqlite3.connect(path)
+        try:
+            return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    for t in ("series", "episodes", "products", "research_log",
+                              "decision_log", "quarantine")}
+        finally:
+            conn.close()
+
+    def verify(self, backup_path: str | Path) -> dict:
+        backup_path = Path(backup_path)
+        manifest_path = backup_path.with_suffix(".manifest.json")
+        if not backup_path.exists() or not manifest_path.exists():
+            raise BackupError("backup or manifest missing")
+        manifest = json.loads(manifest_path.read_text())
+        if _sha256(backup_path) != manifest.get("sha256"):
+            raise BackupError("backup checksum mismatch (file was modified)")
+        if manifest.get("schema_version") != SCHEMA_VERSION or \
+                manifest.get("schema_checksum") != SCHEMA_CHECKSUM:
+            raise BackupError("backup schema does not match this app version")
+        if self._integrity(backup_path) != "ok":
+            raise BackupError("backup integrity_check failed")
+        conn = sqlite3.connect(backup_path)
+        try:
+            conn.execute("PRAGMA foreign_keys=ON")
+            if conn.execute("PRAGMA foreign_key_check").fetchall():
+                raise BackupError("backup foreign key violations")
+            for label, query in (
+                    ("log_id", "SELECT log_id FROM research_log "
+                               "GROUP BY log_id HAVING COUNT(*)>1"),
+                    ("dedupe_key", "SELECT dedupe_key FROM research_log "
+                                   "GROUP BY dedupe_key HAVING COUNT(*)>1"),
+                    ("seq", "SELECT entity_type, entity_id, seq FROM research_log "
+                            "GROUP BY 1,2,3 HAVING COUNT(*)>1")):
+                if conn.execute(query).fetchall():
+                    raise BackupError(f"backup duplicate {label}")
+            parents = {r[0] for r in conn.execute(
+                "SELECT log_id FROM research_log")}
+            for (parent,) in conn.execute(
+                    "SELECT DISTINCT parent_log_id FROM research_log "
+                    "WHERE parent_log_id != ''"):
+                if parent not in parents:
+                    raise BackupError(f"backup missing parent log {parent}")
+        finally:
+            conn.close()
+        counts = self._counts(backup_path)
+        if counts != manifest.get("counts"):
+            raise BackupError("backup counts do not match manifest")
+        return {**manifest, "counts": counts, "path": str(backup_path)}
+
+    def restore(self, backup_path: str | Path) -> dict:
+        """Verify on a copy, rebuild projections, then swap with rollback."""
+        backup_path = Path(backup_path)
+        manifest = self.verify(backup_path)
+        work = self.db_path.with_suffix(".restore-tmp.sqlite3")
+        shutil.copyfile(backup_path, work)
+        try:
+            # Rebuild projections from verified logs on the copy.
+            from .engine import ResearchSystem
+            from .sqlite_ops import OperationalStore
+            from .sqlite_storage import SQLiteResearchStorageAdapter
+            adapter = SQLiteResearchStorageAdapter(work)
+            ops = OperationalStore(
+                self.db_path.parent / "operational.sqlite3")
+            system = ResearchSystem(adapter, ops)
+            system.recover()
+            counts_after = self._counts(work)
+            adapter.close()
+            if counts_after["research_log"] != manifest["counts"]["research_log"] \
+                    or counts_after["decision_log"] != manifest["counts"]["decision_log"]:
+                raise BackupError("projection rebuild changed log/decision counts")
+        except Exception:
+            work.unlink(missing_ok=True)
+            raise
+        rollback = self.db_path.with_suffix(".rollback.sqlite3")
+        if self.db_path.exists():
+            os.replace(self.db_path, rollback)
+        # Stale WAL/SHM from the old DB must never replay over the restore.
+        for suffix in ("-wal", "-shm"):
+            Path(str(self.db_path) + suffix).unlink(missing_ok=True)
+            Path(str(work) + suffix).unlink(missing_ok=True)
+        try:
+            os.replace(work, self.db_path)
+        except Exception:
+            if rollback.exists():
+                os.replace(rollback, self.db_path)
+            raise
+        return {**manifest, "restored_to": str(self.db_path),
+                "rollback_path": str(rollback)}

@@ -143,8 +143,10 @@ class ResearchStore:
 
     @staticmethod
     def _validate_decision(row: dict, payload: dict) -> str | None:
-        if payload.get("actor") != "user":
-            return "decision_actor_not_user"
+        """Human DECISION (actor=user, source=user) or automation DECISION
+        under Káo's pre-authorized policy (actor_type=automation,
+        source=policy_engine, policy id/version/hash + authorization).
+        Automation never records under the user's identity."""
         decision = payload.get("decision")
         if decision not in (ApprovalStatus.APPROVED.value,
                             ApprovalStatus.REJECTED.value,
@@ -152,6 +154,22 @@ class ResearchStore:
             return f"decision_invalid_enum:{decision}"
         if not payload.get("decided_at"):
             return "decision_missing_decided_at"
+        actor_type = payload.get("actor_type")
+        if actor_type == "automation":
+            if payload.get("actor") == "user" or row.get("source") != "policy_engine":
+                return "decision_automation_identity_invalid"
+            for field_name in ("policy_id", "policy_hash", "authorization_id"):
+                if not payload.get(field_name):
+                    return f"decision_automation_missing_{field_name}"
+            if not isinstance(payload.get("policy_version"), int):
+                return "decision_automation_missing_policy_version"
+            if not isinstance(payload.get("rule_results"), dict):
+                return "decision_automation_missing_rule_results"
+            return None
+        if actor_type not in (None, "human"):
+            return f"decision_actor_type_invalid:{actor_type}"
+        if payload.get("actor") != "user":
+            return "decision_actor_not_user"
         if row.get("source") != "user":
             return "decision_source_not_user"
         return None
@@ -270,6 +288,12 @@ class ResearchStore:
             and (row.get("data_layer") == DataLayer.DECISION.value
                  or index in duplicate_reasons)]
         self.quarantined_logs = quarantined
+        record = getattr(self.adapter, "record_quarantine", None)
+        if record is not None and quarantined:
+            try:
+                record(quarantined)
+            except Exception:
+                pass  # audit persistence must not mask verification result
         for index, row in enumerate(all_rows):
             problem = problems.get(index)
             if problem is not None and \
@@ -496,7 +520,8 @@ class ResearchStore:
             if log.data_layer == DataLayer.DECISION:
                 decision = log.payload["decision"]
                 snapshot["approval_status"] = decision
-                snapshot["approved_by"] = log.payload.get("actor", "")
+                snapshot["approved_by"] = (
+                    log.payload.get("actor_id") or log.payload.get("actor", ""))
                 snapshot["approved_at"] = log.payload.get("decided_at", log.created_at)
                 snapshot["latest_decision_log_id"] = log.log_id
                 snapshot["latest_decision"] = decision

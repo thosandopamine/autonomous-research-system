@@ -1,0 +1,16 @@
+<!doctype html><html lang='vi'><meta charset='utf-8'><title>Autonomous Research System</title><body><nav>
+<a href="/">Overview</a> | <a href="/results">Research Results</a> |
+<a href="/approvals">Approval Center</a> | <a href="/monitor">System Monitor</a>
+</nav><p><b>Phase 2:</b> {STORAGE_LABEL}; Mock Claude (Research Agent),
+Mu (Orchestrator). Điểm số mock chỉ là bằng chứng điều phối, không phải
+chất lượng research.</p><hr><h1>Approval Center</h1><p>Chỉ người dùng mới duyệt được. Mỗi quyết định tạo một bản ghi DECISION trong RESEARCH_LOG — nguồn dữ liệu chuẩn cho trạng thái duyệt.</p><h2>Series</h2><p><b>Táº¿t cá» truyá»n Viá»t Nam</b> (ser_a317ae0060f5) —
+            approval: pending,
+            workflow: waiting_approval
+            <form method="post" action="/decide/series/ser_a317ae0060f5">
+              <select name="decision">
+                <option value="approved">Duyệt</option>
+                <option value="rejected">Từ chối</option>
+                <option value="revision_requested">Yêu cầu chỉnh sửa</option>
+              </select>
+              <input name="note" placeholder="Ghi chú">
+              <button>Gửi quyết định</button></form></p><h2>Nội dung Episode</h2><h2>Product</h2></body></html>

@@ -302,3 +302,18 @@ kiểu string đúng bằng locked ID, fail closed nếu thiếu/sai kiểu/khá
 trên mọi đường ghi và ghi header. Regression tests bao phủ
 missing/wrong/non-string cho adapter và ensure_test_spreadsheet.
 Kết quả: **186 passed, 1 skipped**. Gate A vẫn đóng chờ Nong review lại.
+
+
+## Architecture Freeze (2026-12-19) — SQLite thay Google Sheets
+
+Káo chốt bỏ Google Sheets làm kho chính (Gate A Sheets đóng vĩnh viễn),
+SQLite là nguồn dữ liệu duy nhất, Sheet/CSV/Excel/JSON chỉ để xuất.
+Đã triển khai: `ARCHITECTURE_FREEZE.md`, `app/sqlite_storage.py`
+(append-only log/decision, quarantine, projection, episode_products,
+migration checksum), `app/backup.py` (Online Backup + manifest SHA-256
++ restore verify/rollback), `app/export_service.py` (CSV/Excel/JSON/
+báo cáo, chống formula injection), `app/automation.py` (bộ lọc
+PASS/FAIL/UNKNOWN, shadow mặc định, kill switch, DECISION automation
+actor_type=automation), UI pastel đủ tab trong `app/main.py`.
+Test: xem `tests/test_architecture_freeze.py`. Research vẫn MOCK;
+Phase 3 nguồn thật (Google Trends...), Phase 4 Claude thật chưa nối.

@@ -1,17 +1,18 @@
 """Autonomous engine, approval service, and Episode-Product repository.
 
-Approval rule (final architecture): DECISION logs in RESEARCH_LOG are the
-source of truth for approval history/status. Only a valid user action via
-ApprovalService (actor="user") may create a DECISION record. Muse, Claude
-and all AI modules are permission-blocked from deciding or approving.
+Approval rule (Architecture Freeze): DECISION logs are the source of truth
+for approval history/status. A human DECISION comes only from a valid user
+action via ApprovalService. An automation DECISION comes only from the
+Policy Engine under Káo's pre-authorized policy, recorded with
+actor_type=automation (never under the user's identity). Muse, Claude and
+all AI modules are permission-blocked from deciding or approving.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Protocol
 
-from .fake_sheets import FakeSheetsAdapter
-from .google_sheets import GoogleSheetsAdapter
+from .sqlite_storage import SQLiteResearchStorageAdapter
 from .models import (
     ApprovalStatus,
     DataLayer,
@@ -24,7 +25,6 @@ from .models import (
 from .modules import (
     MODULES, MockClaudeResearchAdapter, MuOrchestrator, PermissionDenied,
 )
-from .sheets_schema import MASTER_SPREADSHEET_TITLE, TEST_SPREADSHEET_TITLE
 from .sqlite_ops import OperationalStore
 from .storage import ResearchStore
 
@@ -125,8 +125,40 @@ class ApprovalService:
             dedupe_key=f"decision:{entity_id}:{new_id('d')}",
             module="approval_center", source="user",
         )
-        # Log first + readback verify, then snapshot projection rebuilds
-        # approval fields from this (and prior) DECISION logs only.
+        # Log first + verify, then snapshot projection rebuilds approval
+        # fields from this (and prior) DECISION logs only.
+        return self.system.store.commit_log_and_snapshot(log)
+
+    def decide_automation(self, entity_type: EntityType, entity_id: str,
+                          decision: str, *, policy_id: str,
+                          policy_version: int, policy_hash: str,
+                          authorization_id: str, rule_results: dict,
+                          evidence_log_ids: list, reason: str = "") -> dict:
+        """Automation DECISION under Káo's pre-authorized policy only.
+        Called exclusively by the Policy Engine after a PASS evaluation
+        with a live, authorized policy; identity is never the user."""
+        decision = ApprovalStatus(decision).value
+        if decision == ApprovalStatus.PENDING.value:
+            raise ValueError("decision must be approved, rejected or revision_requested")
+        if not self.system.store.get_snapshot(entity_type, entity_id):
+            raise KeyError(f"{entity_type.value} {entity_id} not found")
+        workflow_status = {"approved": "completed", "rejected": "paused",
+                           "revision_requested": "paused"}[decision]
+        log = ResearchLog(
+            entity_type=entity_type, entity_id=entity_id,
+            data_layer=DataLayer.DECISION, record_type="automation_decision",
+            payload={"decision": decision, "actor_type": "automation",
+                     "actor_id": "policy_engine", "actor": "automation",
+                     "policy_id": policy_id, "policy_version": policy_version,
+                     "policy_hash": policy_hash,
+                     "authorization_id": authorization_id,
+                     "rule_results": rule_results,
+                     "evidence_log_ids": evidence_log_ids,
+                     "reason": reason, "decided_at": now_iso(),
+                     "snapshot": {"workflow_status": workflow_status}},
+            dedupe_key=f"decision:{entity_id}:{new_id('d')}",
+            module="policy_engine", source="policy_engine",
+        )
         return self.system.store.commit_log_and_snapshot(log)
 
 
@@ -139,36 +171,29 @@ class ResearchSystem:
         self.mu = MuOrchestrator()
         self.store = ResearchStore(adapter, ops=ops)
         self.approvals = ApprovalService(self)
+        self.data_dir = None
         self.links: EpisodeProductRepository = ProductIdsLinkRepository(self)
 
     @classmethod
     def from_data_dir(cls, data_dir: str | Path) -> "ResearchSystem":
+        """Default app: SQLite is the sole business-data source, inside
+        the app data dir (share = take the app, no attached files)."""
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
-        adapter = FakeSheetsAdapter(data_dir / "fake_sheets_state.json")
+        adapter = SQLiteResearchStorageAdapter(data_dir / "app.sqlite3")
         ops = OperationalStore(data_dir / "operational.sqlite3")
         system = cls(adapter, ops)
-        system.recover()  # rebuild snapshots from verified logs on startup
+        system.data_dir = data_dir
+        system.recover()
         return system
 
     @classmethod
-    def from_google_sheets(cls, spreadsheet_id: str, data_dir: str | Path,
-                           allow_master: bool = False) -> "ResearchSystem":
-        """Phase 2: real Google Sheets (test spreadsheet by default;
-        Master requires the separate explicit grant allow_master=True,
-        which locks expected_title to the canonical Master identity).
-        Claude remains Mock in Phase 2; all data stays data_origin=mock."""
-        data_dir = Path(data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        adapter = GoogleSheetsAdapter(
-            spreadsheet_id, allow_master=allow_master,
-            expected_title=(MASTER_SPREADSHEET_TITLE if allow_master
-                            else TEST_SPREADSHEET_TITLE))
-        adapter.ensure_schema()
-        ops = OperationalStore(data_dir / "operational.sqlite3")
-        system = cls(adapter, ops)
-        system.recover()
-        return system
+    def from_google_sheets(cls, *args, **kwargs) -> "ResearchSystem":
+        """Removed by Architecture Freeze: Google Sheets is export-only,
+        never a write path. Kept as a fail-closed stub."""
+        raise RuntimeError(
+            "Google Sheets storage was retired by the Architecture Freeze; "
+            "SQLite is the sole source and Sheets is an export format only")
 
     def recover(self):
         return self.store.recover_all()
