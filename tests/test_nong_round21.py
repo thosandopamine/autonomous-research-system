@@ -32,7 +32,8 @@ def _bundle_with(entries: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for name, data in entries.items():
-            zf.writestr(name, data)
+            if name:  # zipfile on some Python versions rejects empty names
+                zf.writestr(name, data)
         zf.writestr("manifest.json", json.dumps(manifest))
     return buf.getvalue()
 
