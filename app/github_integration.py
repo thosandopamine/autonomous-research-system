@@ -193,6 +193,7 @@ class GitHubIntegration:
             "task_id": task["task_id"],
             "issue_number": created.get("number"),
             "issue_url": created.get("html_url", ""),
+            "keyword": task["keyword"],
             "status": "QUEUED",
         }
 
