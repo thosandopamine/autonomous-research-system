@@ -433,12 +433,20 @@ class PolicyEngine:
                     candidate = payload["candidate"]
         detail = {"pain_fit": None, "pain_match_status": None,
                   "threshold": 70}
+
+        def _seen_key(value):
+            # str(huge int) itself raises past Python's digit limit.
+            if isinstance(value, int) and not isinstance(value, bool) \
+                    and value.bit_length() > 1024:
+                return ("huge_int", value > 0, value.bit_length())
+            return str(value)
+
         values = {}
         for field in ("pain_fit", "pain_match_status"):
-            seen = {str(src[field]) for src in (candidate, snapshot)
+            seen = {_seen_key(src[field]) for src in (candidate, snapshot)
                     if src.get(field) is not None}
             if len(seen) > 1:
-                detail[field] = sorted(seen)
+                detail[field] = sorted(str(k) for k in seen)
                 return True, f"pain_data_inconsistent:{field}", detail
             values[field] = candidate.get(field, snapshot.get(field))
             detail[field] = values[field]
@@ -448,7 +456,12 @@ class PolicyEngine:
         if isinstance(pain_fit, bool) or not isinstance(
                 pain_fit, (int, float)):
             return True, "pain_fit_invalid:UNKNOWN_blocked", detail
-        fit = float(pain_fit)
+        try:
+            fit = float(pain_fit)
+        except OverflowError:
+            # Huge int (e.g. 10**10000): invalid, BLOCKED, no crash.
+            detail["pain_fit"] = "overflow"
+            return True, "pain_fit_invalid:UNKNOWN_blocked", detail
         if not math.isfinite(fit) or not 0 <= fit <= 100:
             return True, "pain_fit_invalid:UNKNOWN_blocked", detail
         expected = "MATCH" if fit >= 70 else "MISMATCH"

@@ -82,3 +82,6 @@ văn hóa Tết. Provenance RSS lưu bền vững ở `trend_evidence` (nội b�
 ## Fix Pack 3 (Nong)
 - Vault fail-closed: thư mục vault phải là thư mục thật (không symlink), chmod 0700 bắt buộc thành công và kiểm tra mode thực tế đúng 0700 + đúng chủ sở hữu, không đảm bảo thì từ chối khởi tạo. Key file phải là file thường (không symlink), chmod/fchmod 0600 bắt buộc và kiểm tra mode thực tế đúng 0600; lỗi chmod ở bất kỳ bước nào đều từ chối, không bỏ qua.
 - `pain_fit` miền hợp lệ duy nhất: số int/float hữu hạn trong [0, 100]. Ngoài miền, NaN/Infinity, boolean, chuỗi hay kiểu khác → `UNKNOWN`/BLOCKED, Win Score `INCOMPLETE`, không auto; thiếu hẳn → `INSUFFICIENT_DATA`.
+
+## Fix Pack 4 (Nong)
+- `pain_fit` số nguyên cực lớn (vd `10**10000`) gây `OverflowError` khi `float()` được bắt ở cả `flow.valid_pain_fit` và `PolicyEngine._pain_gate`: chuẩn hóa invalid → Flow `UNKNOWN`, Win Score `INCOMPLETE`, không auto; Policy BLOCKED `pain_fit_invalid:UNKNOWN_blocked`, không exception.

@@ -55,7 +55,11 @@ def valid_pain_fit(pain_fit) -> float | None:
     """pain_fit domain: finite int/float in [0, 100], never bool/str."""
     if isinstance(pain_fit, bool) or not isinstance(pain_fit, (int, float)):
         return None
-    value = float(pain_fit)
+    try:
+        value = float(pain_fit)
+    except OverflowError:
+        # Huge int (e.g. 10**10000): invalid domain value, not a crash.
+        return None
     if not math.isfinite(value) or not 0 <= value <= 100:
         return None
     return value
