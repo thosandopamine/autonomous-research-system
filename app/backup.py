@@ -42,22 +42,55 @@ class BackupService:
         self.keep = keep
         self._scheduler_stop = threading.Event()
         self._scheduler_thread = None
+        self._scheduler_lock = threading.Lock()
+        self._scheduler_interval = None
         self.last_scheduler_error = ""
+        self.last_backup_at = ""
 
-    def start_scheduler(self, interval_seconds: float = 86400) -> None:
-        """Automatic periodic backup (daemon thread, idempotent)."""
-        if self._scheduler_thread and self._scheduler_thread.is_alive():
-            return
-        self._scheduler_stop.clear()
-        def _run():
-            while not self._scheduler_stop.wait(interval_seconds):
-                try:
-                    self.backup()
-                except Exception as exc:  # surfaced, never silent-crash app
-                    self.last_scheduler_error = str(exc)
-        self._scheduler_thread = threading.Thread(
-            target=_run, name="ars-backup-scheduler", daemon=True)
-        self._scheduler_thread.start()
+    def start_scheduler(self, interval_seconds: float = 86400) -> bool:
+        """Automatic periodic backup (daemon thread). Idempotent: a
+        second call while running is a no-op, never a duplicate thread.
+        Returns True only when a new thread was started."""
+        with self._scheduler_lock:
+            if self._scheduler_thread and self._scheduler_thread.is_alive():
+                return False
+            self._scheduler_stop.clear()
+            self._scheduler_interval = interval_seconds
+            def _run():
+                while not self._scheduler_stop.wait(interval_seconds):
+                    try:
+                        self.backup()
+                    except Exception as exc:  # surfaced, never silent
+                        self.last_scheduler_error = str(exc)
+            self._scheduler_thread = threading.Thread(
+                target=_run, name="ars-backup-scheduler", daemon=True)
+            self._scheduler_thread.start()
+            return True
+
+    def scheduler_status(self) -> dict:
+        backups = self.list_backups()
+        return {
+            "running": self.scheduler_running,
+            "interval_seconds": self._scheduler_interval,
+            "last_backup_at": self.last_backup_at or
+                (backups[0].get("created_at", "") if backups else ""),
+            "last_error": self.last_scheduler_error,
+            "backup_count": len(backups),
+        }
+
+    def backup_if_overdue(self, max_age_seconds: float = 86400) -> dict | None:
+        """Startup hook: back up when no backup exists or newest is old."""
+        from datetime import datetime, timezone
+        backups = self.list_backups()
+        if backups:
+            try:
+                created = datetime.fromisoformat(backups[0]["created_at"])
+                age = (datetime.now(timezone.utc) - created).total_seconds()
+                if age < max_age_seconds:
+                    return None
+            except (KeyError, ValueError):
+                pass
+        return self.backup()
 
     def stop_scheduler(self) -> None:
         self._scheduler_stop.set()
@@ -97,6 +130,7 @@ class BackupService:
         manifest_tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
         os.replace(manifest_tmp, manifest_path)
         self._prune()
+        self.last_backup_at = manifest["created_at"]
         return {**manifest, "path": str(final),
                 "manifest_path": str(manifest_path)}
 
@@ -178,14 +212,16 @@ class BackupService:
             raise BackupError("backup counts do not match manifest")
         return {**manifest, "counts": counts, "path": str(backup_path)}
 
-    def restore(self, backup_path: str | Path, on_restored=None) -> dict:
-        """Verify on a copy, rebuild projections, then swap with rollback."""
+    def restore(self, backup_path: str | Path, on_restored=None,
+                before_swap=None, health_check=None) -> dict:
+        """Verify on a copy, rebuild projections, close live connections
+        + checkpoint WAL, swap, health-check; any failure after the swap
+        rolls back automatically to the previous DB and reloads it."""
         backup_path = Path(backup_path)
         manifest = self.verify(backup_path)
         work = self.db_path.with_suffix(".restore-tmp.sqlite3")
         shutil.copyfile(backup_path, work)
         try:
-            # Rebuild projections from verified logs on the copy.
             from .engine import ResearchSystem
             from .sqlite_ops import OperationalStore
             from .sqlite_storage import SQLiteResearchStorageAdapter
@@ -203,22 +239,51 @@ class BackupService:
             work.unlink(missing_ok=True)
             raise
         rollback = self.db_path.with_suffix(".rollback.sqlite3")
+        # Close live connections and checkpoint WAL before touching files,
+        # so no stale handle or WAL frame can replay over the restore.
+        if before_swap is not None:
+            before_swap()
         if self.db_path.exists():
+            try:
+                conn = sqlite3.connect(self.db_path)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                pass
             os.replace(self.db_path, rollback)
-        # Stale WAL/SHM from the old DB must never replay over the restore.
         for suffix in ("-wal", "-shm"):
             Path(str(self.db_path) + suffix).unlink(missing_ok=True)
             Path(str(work) + suffix).unlink(missing_ok=True)
         try:
             os.replace(work, self.db_path)
-        except Exception:
-            if rollback.exists():
-                os.replace(rollback, self.db_path)
-            raise
-        result = {**manifest, "restored_to": str(self.db_path),
-                  "rollback_path": str(rollback)}
-        if on_restored is not None:
-            # Caller closes/reopens live connections so the running app
-            # reads/writes the restored DB, never a stale handle.
-            on_restored()
-        return result
+            if on_restored is not None:
+                on_restored()  # reload live services on the restored DB
+            if health_check is not None:
+                health = health_check()
+                if isinstance(health, dict) and not health.get("ok", True):
+                    raise BackupError(f"post-restore health check failed: {health}")
+                if health is False:
+                    raise BackupError("post-restore health check failed")
+        except Exception as exc:
+            # Automatic rollback: restored DB aside, previous DB back,
+            # stale WAL/SHM removed, services reloaded on the old DB.
+            failed = self.db_path.with_suffix(".failed-restore.sqlite3")
+            try:
+                if self.db_path.exists():
+                    os.replace(self.db_path, failed)
+                for suffix in ("-wal", "-shm"):
+                    Path(str(self.db_path) + suffix).unlink(missing_ok=True)
+                if rollback.exists():
+                    os.replace(rollback, self.db_path)
+                if on_restored is not None:
+                    on_restored()
+            except Exception as rollback_exc:
+                raise BackupError(
+                    f"restore failed ({exc}) and rollback failed "
+                    f"({rollback_exc}); rollback file: {rollback}") from exc
+            raise BackupError(
+                f"restore failed and was rolled back: {exc}") from exc
+        return {**manifest, "restored_to": str(self.db_path),
+                "rollback_path": str(rollback)}

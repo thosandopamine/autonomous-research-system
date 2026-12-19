@@ -27,7 +27,7 @@ from .storage_contracts import (
 )
 
 APP_VERSION = "2.0.0-sqlite"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _TABLE_BY_TAB = {"SERIES": "series", "EPISODES": "episodes", "PRODUCTS": "products"}
 _ENTITY_BY_TAB = {"SERIES": "series", "EPISODES": "episode", "PRODUCTS": "product"}
@@ -218,6 +218,12 @@ _DDL = [
         status TEXT NOT NULL DEFAULT 'mock',
         account_label TEXT NOT NULL DEFAULT '',
         secret_ref TEXT NOT NULL DEFAULT '',
+        credential_present INTEGER NOT NULL DEFAULT 0 CHECK (credential_present IN (0,1)),
+        authenticated INTEGER NOT NULL DEFAULT 0 CHECK (authenticated IN (0,1)),
+        connection_test_passed INTEGER NOT NULL DEFAULT 0 CHECK (connection_test_passed IN (0,1)),
+        research_enabled INTEGER NOT NULL DEFAULT 0 CHECK (research_enabled IN (0,1)),
+        last_test_at TEXT NOT NULL DEFAULT '',
+        last_test_result TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS source_registry (
         source_id TEXT PRIMARY KEY,
@@ -229,6 +235,12 @@ _DDL = [
         terms TEXT NOT NULL DEFAULT '',
         retention TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'planned',
+        provenance_label TEXT NOT NULL DEFAULT 'PUBLIC_OBSERVATION'
+            CHECK (provenance_label IN ('PLATFORM_REPORTED','NETWORK_REPORTED',
+                   'PROVIDER_ESTIMATE','PUBLIC_OBSERVATION','MODEL_INFERENCE')),
+        metric_kind TEXT NOT NULL DEFAULT 'observation'
+            CHECK (metric_kind IN ('actual','estimate','observation','mixed')),
+        pricing TEXT NOT NULL DEFAULT 'free',
         updated_at TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY,
@@ -308,6 +320,32 @@ class SQLiteResearchStorageAdapter:
             try:
                 for stmt in _DDL:
                     cur.execute(stmt)
+                # v2 -> v3 additive columns for existing databases.
+                for table, col, ddl in (
+                    ("connection_settings", "credential_present",
+                     "INTEGER NOT NULL DEFAULT 0"),
+                    ("connection_settings", "authenticated",
+                     "INTEGER NOT NULL DEFAULT 0"),
+                    ("connection_settings", "connection_test_passed",
+                     "INTEGER NOT NULL DEFAULT 0"),
+                    ("connection_settings", "research_enabled",
+                     "INTEGER NOT NULL DEFAULT 0"),
+                    ("connection_settings", "last_test_at",
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("connection_settings", "last_test_result",
+                     "TEXT NOT NULL DEFAULT ''"),
+                    ("source_registry", "provenance_label",
+                     "TEXT NOT NULL DEFAULT 'PUBLIC_OBSERVATION'"),
+                    ("source_registry", "metric_kind",
+                     "TEXT NOT NULL DEFAULT 'observation'"),
+                    ("source_registry", "pricing",
+                     "TEXT NOT NULL DEFAULT 'free'"),
+                ):
+                    cols = {r[1] for r in cur.execute(
+                        f"PRAGMA table_info({table})")}
+                    if col not in cols:
+                        cur.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 row = cur.execute(
                     "SELECT checksum FROM schema_migrations WHERE version=?",
                     (SCHEMA_VERSION,)).fetchone()
@@ -319,8 +357,8 @@ class SQLiteResearchStorageAdapter:
                     raise SchemaMismatchError(
                         "SQLite schema checksum mismatch; refusing to run "
                         "against a modified schema")
-                # v1 -> v2: new tables were created above (IF NOT EXISTS);
-                # v1 checksum row stays as history.
+                # Older checksum rows stay as history; additive columns above
+                # migrate existing databases forward.
                 cur.execute("COMMIT")
             except Exception:
                 cur.execute("ROLLBACK")

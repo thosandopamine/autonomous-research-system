@@ -144,16 +144,26 @@ class PolicyEngine:
             conn.close()
         return self.get_policy(policy_id)
 
-    def authorize(self, policy_id: str, *, approved_by: str,
+    def authorize(self, policy_id: str, *, principal=None,
+                  approved_by=None,
                   scopes: list[str] | None = None, mode: str = "live",
                   effective_from: str = "", effective_until: str = "") -> dict:
-        """Record Káo's grant. approved_by must be the authenticated owner
-        identity supplied by the auth layer — never a hardcoded default.
-        Scopes are granted separately: auto_approve and/or auto_run."""
+        """Record Káo's grant. Requires an authenticated Principal whose
+        session is re-verified against owner_sessions; a free-form
+        approved_by string is rejected outright. Scopes are granted
+        separately: auto_approve and/or auto_run."""
         if mode not in ("shadow", "live"):
             raise ValueError("mode must be shadow or live")
-        if not (approved_by or "").strip():
-            raise ValueError("approved_by (authenticated owner) is required")
+        if approved_by is not None:
+            raise ValueError(
+                "approved_by free-form strings are not accepted; pass an "
+                "authenticated Principal from OwnerAuth")
+        from .auth import AuthError, OwnerAuth
+        try:
+            principal = OwnerAuth(self.db_path).verify_principal(principal)
+        except AuthError as exc:
+            raise ValueError(str(exc)) from exc
+        approved_by = principal.username
         policy = self.get_policy(policy_id)
         if policy is None:
             raise KeyError(f"policy {policy_id} not found")
@@ -182,14 +192,14 @@ class PolicyEngine:
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (authorization_id, policy_id, policy["version"],
                  policy["policy_hash"], policy["entity_type"],
-                 json.dumps(scopes), mode, approved_by.strip(), now,
+                 json.dumps(scopes), mode, approved_by, now,
                  effective_from or now, effective_until))
             conn.execute(
                 """UPDATE automation_policies SET enabled=1, mode=?,
                    authorization_id=?, approved_by=?, approved_at=?,
                    authorized_scope=?, effective_from=?, effective_until=?,
                    updated_at=? WHERE policy_id=?""",
-                (mode, authorization_id, approved_by.strip(), now,
+                (mode, authorization_id, approved_by, now,
                  json.dumps(scopes), effective_from or now, effective_until,
                  now, policy_id))
             conn.commit()

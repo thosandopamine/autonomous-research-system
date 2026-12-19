@@ -639,23 +639,77 @@ class ResearchStore:
 
     def verified_evidence_log_ids(self, entity_type: EntityType,
                                   entity_id: str) -> list[str]:
-        """Evidence log IDs that passed Mu verification, from RESEARCH_LOG.
-        RAW research results + Mu validation/normalize/evaluate records;
-        never DECISION logs, never just last_applied_log_id."""
-        evidence_types = {"claude_research_result", "mu_validation",
-                          "mu_normalize", "mu_evaluate"}
-        ids = []
-        for row in self.list_verified_logs(entity_type, entity_id):
-            if row.get("data_layer") == DataLayer.DECISION.value:
-                continue
-            if row.get("record_type") not in evidence_types:
+        """Mu-confirmed evidence set, explicitly built — never inferred
+        from record type alone.
+
+        A raw Claude result enters the set ONLY when an accepted
+        mu_validation record confirms it, via its parent_log_id and/or
+        the validation payload's confirmed_evidence_log_ids list.
+        mu_normalize/mu_evaluate records enter only when their parent
+        chain leads to a confirmed raw result or an accepted validation.
+        Rejected/insufficient rounds contribute nothing. DECISION logs
+        and last_applied_log_id are never evidence.
+        """
+        rows = self.list_verified_logs(entity_type, entity_id)
+        by_id = {r["log_id"]: r for r in rows}
+        confirmed_raw: set[str] = set()
+        accepted_validations: set[str] = set()
+        for row in rows:
+            if row.get("record_type") != "mu_validation":
                 continue
             payload = strict_json_loads(row["payload_json"])
             validation = payload.get("validation") or {}
-            if row["record_type"] == "mu_validation" and \
-                    validation.get("accepted") is not True:
+            if validation.get("accepted") is not True:
                 continue
-            ids.append(row["log_id"])
+            accepted_validations.add(row["log_id"])
+            candidates = []
+            parent_id = row.get("parent_log_id") or ""
+            if parent_id:
+                candidates.append(parent_id)
+            for key in ("confirmed_evidence_log_ids", "evidence_log_ids"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    candidates.extend(v for v in value if isinstance(v, str))
+                value = validation.get(key)
+                if isinstance(value, list):
+                    candidates.extend(v for v in value if isinstance(v, str))
+            for candidate in candidates:
+                target = by_id.get(candidate)
+                if target is not None and \
+                        target.get("record_type") == "claude_research_result" and \
+                        target.get("data_layer") != DataLayer.DECISION.value:
+                    confirmed_raw.add(candidate)
+        if not accepted_validations:
+            return []
+
+        def chain_confirmed(row) -> bool:
+            seen = set()
+            current = row
+            while current is not None:
+                cid = current["log_id"]
+                if cid in seen:
+                    return False
+                seen.add(cid)
+                if cid in confirmed_raw or cid in accepted_validations:
+                    return True
+                parent_id = current.get("parent_log_id") or ""
+                current = by_id.get(parent_id) if parent_id else None
+            return False
+
+        ids = []
+        for row in rows:  # seq order preserved
+            if row.get("data_layer") == DataLayer.DECISION.value:
+                continue
+            record_type = row.get("record_type")
+            if record_type == "claude_research_result":
+                if row["log_id"] in confirmed_raw:
+                    ids.append(row["log_id"])
+            elif record_type == "mu_validation":
+                if row["log_id"] in accepted_validations:
+                    ids.append(row["log_id"])
+            elif record_type in ("mu_normalize", "mu_evaluate"):
+                if chain_confirmed(row):
+                    ids.append(row["log_id"])
         return ids
 
     def recover_entity(self, entity_type: EntityType, entity_id: str) -> dict:

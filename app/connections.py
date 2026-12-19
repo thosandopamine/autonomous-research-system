@@ -83,6 +83,109 @@ SOURCE_SEED = [
 ]
 
 
+_SEED_META = {
+    "tiktok": ("PLATFORM_REPORTED", "mixed", "free_or_partner"),
+    "facebook": ("PLATFORM_REPORTED", "mixed", "free_or_partner"),
+    "google_trends": ("PLATFORM_REPORTED", "observation", "free"),
+    "youtube": ("PLATFORM_REPORTED", "actual", "free_quota"),
+    "gdelt": ("PUBLIC_OBSERVATION", "observation", "free"),
+    "world_bank": ("PLATFORM_REPORTED", "actual", "free"),
+    "openalex": ("PUBLIC_OBSERVATION", "observation", "free"),
+}
+for _s in SOURCE_SEED:
+    _prov, _metric, _pricing = _SEED_META[_s["source_id"]]
+    _s.setdefault("provenance_label", _prov)
+    _s.setdefault("metric_kind", _metric)
+    _s.setdefault("pricing", _pricing)
+
+# Aggregator sources (Nong proposal): free official/network sources first,
+# paid third-party estimators stay pending_access — never bought silently.
+# GMV estimates (PROVIDER_ESTIMATE) are kept strictly separate from
+# platform/network-reported actual revenue.
+SOURCE_SEED += [
+    dict(source_id="tiktok_creative_center", name="TikTok Creative Center",
+         priority=8, purpose="hashtags, sounds, creators, top videos/ads, keyword insight",
+         access_method="official_ui_or_business_api",
+         api_status="Business API covers some discovery; bulk Creative Center export unverified",
+         terms="Official TikTok surface; top products are ad-system highlights, not total best sellers",
+         retention="metadata+observation+parameters", status="planned",
+         provenance_label="PLATFORM_REPORTED", metric_kind="observation",
+         pricing="free"),
+    dict(source_id="tiktok_shop_affiliate", name="TikTok Shop Affiliate Center",
+         priority=9, purpose="affiliate products, commission, campaigns, own orders",
+         access_method="official_api_or_authorized_account",
+         api_status="Affiliate APIs need granted access/partner eligibility",
+         terms="Own account data only; commission/order as platform records them",
+         retention="observations + parameters", status="planned",
+         provenance_label="PLATFORM_REPORTED", metric_kind="actual",
+         pricing="free"),
+    dict(source_id="meta_ad_library", name="Meta Ad Library",
+         priority=10, purpose="running Facebook/Instagram ads, Page, creative, run time",
+         access_method="official_ui_or_api",
+         api_status="API scope narrower than full commercial ad archive; UI download after login/terms",
+         terms="Proves an ad ran and how it looked; no revenue/ROAS",
+         retention="metadata+excerpt+hash", status="planned",
+         provenance_label="PLATFORM_REPORTED", metric_kind="observation",
+         pricing="free"),
+    dict(source_id="accesstrade", name="ACCESSTRADE",
+         priority=11, purpose="affiliate campaigns, clicks, conversions, commission states",
+         access_method="publisher_dashboard_or_api",
+         api_status="Full publisher API unverified; confirm before connector",
+         terms="Separate generated vs approved vs paid commission; network scope only",
+         retention="observations + parameters", status="planned",
+         provenance_label="NETWORK_REPORTED", metric_kind="actual",
+         pricing="free"),
+    dict(source_id="ecomobi", name="Ecomobi",
+         priority=12, purpose="affiliate offers, tracking links, clicks, conversions, commission",
+         access_method="publisher_api",
+         api_status="Publisher API published; account terms/pricing to confirm",
+         terms="Network-reported conversions/commission only",
+         retention="observations + parameters", status="planned",
+         provenance_label="NETWORK_REPORTED", metric_kind="actual",
+         pricing="free"),
+    dict(source_id="kalodata", name="Kalodata",
+         priority=20, purpose="TikTok Shop products/shops/creators/videos, estimated sales/GMV",
+         access_method="third_party_api",
+         api_status="API + trial per vendor docs; Vietnam coverage/price after trial unverified",
+         terms="Estimated GMV is PROVIDER_ESTIMATE, never confirmed revenue; verify storage rights",
+         retention="per vendor license only", status="pending_access",
+         provenance_label="PROVIDER_ESTIMATE", metric_kind="estimate",
+         pricing="paid_trial"),
+    dict(source_id="fastmoss", name="FastMoss",
+         priority=21, purpose="TikTok Shop top products, shops/creators/livestreams, estimated sales",
+         access_method="third_party_api",
+         api_status="Developer API per-request pricing; Vietnam coverage unverified",
+         terms="Estimated sales only; confirm fields and storage rights before buying",
+         retention="per vendor license only", status="pending_access",
+         provenance_label="PROVIDER_ESTIMATE", metric_kind="estimate",
+         pricing="paid_trial"),
+    dict(source_id="socialheat", name="YouNet SocialHeat",
+         priority=22, purpose="Facebook/TikTok/YouTube discussion, topics, sentiment",
+         access_method="third_party_dashboard_export",
+         api_status="Self-serve API unverified; quote-based",
+         terms="Social listening sample, not whole market; confirm TikTok/Facebook scope",
+         retention="per contract only", status="pending_access",
+         provenance_label="PROVIDER_ESTIMATE", metric_kind="estimate",
+         pricing="paid_quote"),
+    dict(source_id="kompa", name="Kompa",
+         priority=23, purpose="social listening topics/sentiment/share across platforms",
+         access_method="third_party_dashboard_webhook",
+         api_status="Full query API/export unverified; quote-based",
+         terms="Benchmark with real keywords before contract; not revenue data",
+         retention="per contract only", status="pending_access",
+         provenance_label="PROVIDER_ESTIMATE", metric_kind="estimate",
+         pricing="paid_quote"),
+    dict(source_id="metric_vn", name="Metric.vn",
+         priority=24, purpose="Vietnam e-commerce GMV, products, shops, market share",
+         access_method="third_party_api_enterprise",
+         api_status="Big Data APIs on enterprise plans; confirm TikTok Shop coverage",
+         terms="Platform GMV estimates; confirm scope before buying",
+         retention="per contract only", status="pending_access",
+         provenance_label="PROVIDER_ESTIMATE", metric_kind="estimate",
+         pricing="paid_quote"),
+]
+
+
 class ConnectionError_(Exception):
     pass
 
@@ -104,11 +207,18 @@ class ConnectionCenter:
                 conn.execute(
                     """INSERT INTO source_registry (source_id, name, priority,
                        purpose, access_method, api_status, terms, retention,
-                       status, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(source_id) DO NOTHING""",
+                       status, provenance_label, metric_kind, pricing,
+                       updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(source_id) DO UPDATE SET
+                       provenance_label=excluded.provenance_label,
+                       metric_kind=excluded.metric_kind,
+                       pricing=excluded.pricing""",
                     (s["source_id"], s["name"], s["priority"], s["purpose"],
                      s["access_method"], s["api_status"], s["terms"],
-                     s["retention"], s["status"], now_iso()))
+                     s["retention"], s["status"],
+                     s.get("provenance_label", "PUBLIC_OBSERVATION"),
+                     s.get("metric_kind", "observation"),
+                     s.get("pricing", "free"), now_iso()))
             conn.commit()
         finally:
             conn.close()
@@ -130,6 +240,9 @@ class ConnectionCenter:
             if row is None:
                 return {"mode": "mock", "status": "mock",
                         "account_label": "", "secret_ref": "",
+                        "credential_present": 0, "authenticated": 0,
+                        "connection_test_passed": 0, "research_enabled": 0,
+                        "last_test_at": "", "last_test_result": "",
                         "updated_at": ""}
             data = dict(row)
             data.pop("id", None)
@@ -139,8 +252,10 @@ class ConnectionCenter:
 
     def configure(self, mode: str, account_label: str = "",
                   secret_ref: str = "", browser_logged_in: bool = False) -> dict:
-        """Store mode + status only. API keys are never accepted here:
-        secret_ref must point at secure storage (env:/vault:)."""
+        """Store configuration only — never a key, and never claim
+        'ready': configured != credential present != authenticated !=
+        connection test passed != research enabled. Reconfiguring
+        resets authentication/test/research flags (fail closed)."""
         if mode not in CONNECTION_MODES:
             raise ConnectionError_(f"unknown connection mode {mode!r}")
         secret_ref = (secret_ref or "").strip()
@@ -153,30 +268,39 @@ class ConnectionCenter:
         elif secret_ref and not _SECRET_REF_RE.match(secret_ref):
             raise ConnectionError_("secret_ref must be env:NAME or vault:name")
         if mode == "browser":
-            status = "ready" if browser_logged_in else "needs_login"
+            credential_present = bool(browser_logged_in)
+            status = "configured_unverified" if credential_present \
+                else "needs_login"
         elif mode == "api":
-            status = "ready" if self._secret_available(secret_ref) \
+            credential_present = self._secret_available(secret_ref)
+            status = "configured_unverified" if credential_present \
                 else "needs_secret"
         elif mode == "manual":
-            status = "manual"
+            credential_present, status = False, "manual"
         else:
-            status = "mock"
+            credential_present, status = False, "mock"
         conn = self._conn()
         try:
             conn.execute(
                 """INSERT INTO connection_settings (id, mode, status,
-                   account_label, secret_ref, updated_at) VALUES (1,?,?,?,?,?)
+                   account_label, secret_ref, credential_present,
+                   authenticated, connection_test_passed, research_enabled,
+                   last_test_at, last_test_result, updated_at)
+                   VALUES (1,?,?,?,?,?,0,0,0,'','',?)
                    ON CONFLICT(id) DO UPDATE SET mode=excluded.mode,
                    status=excluded.status,
                    account_label=excluded.account_label,
                    secret_ref=excluded.secret_ref,
-                   updated_at=excluded.updated_at""",
+                   credential_present=excluded.credential_present,
+                   authenticated=0, connection_test_passed=0,
+                   research_enabled=0, last_test_at='',
+                   last_test_result='', updated_at=excluded.updated_at""",
                 (mode, status, (account_label or "").strip()[:80],
-                 secret_ref, now_iso()))
+                 secret_ref, int(credential_present), now_iso()))
             conn.commit()
         finally:
             conn.close()
-        return self.get_connection()
+        return self.status()
 
     @staticmethod
     def _secret_available(secret_ref: str) -> bool:
@@ -184,10 +308,51 @@ class ConnectionCenter:
             return bool(os.environ.get(secret_ref[4:]))
         return False  # vault resolution happens at runtime, not stored here
 
+    def test_connection(self) -> dict:
+        """Real connection test hook. Phase 4 not connected yet, so this
+        honestly records not_tested/not_connected and never flips
+        authenticated/test/research flags on."""
+        current = self.get_connection()
+        result = ("mock_mode" if current["mode"] == "mock" else
+                  "manual_mode" if current["mode"] == "manual" else
+                  "not_connected_phase4_pending")
+        conn = self._conn()
+        try:
+            conn.execute(
+                "UPDATE connection_settings SET last_test_at=?, "
+                "last_test_result=?, authenticated=0, "
+                "connection_test_passed=0, research_enabled=0 WHERE id=1",
+                (now_iso(), result))
+            conn.commit()
+        finally:
+            conn.close()
+        return self.status()
+
     def status(self) -> dict:
         conn = self.get_connection()
-        if conn["mode"] == "api":
-            conn["status"] = "ready" if self._secret_available(
-                conn["secret_ref"]) else "needs_secret"
-        conn["research_mode"] = "mock"  # until Phase 3/4 connectors land
+        mode = conn["mode"]
+        configured = mode in ("browser", "api") or bool(conn.get("updated_at"))
+        credential_present = bool(conn.get("credential_present"))
+        if mode == "api":
+            # Credential presence is checked live, never assumed stored.
+            credential_present = self._secret_available(conn["secret_ref"])
+            conn["status"] = "configured_unverified" \
+                if credential_present else "needs_secret"
+        authenticated = bool(conn.get("authenticated"))
+        test_passed = bool(conn.get("connection_test_passed"))
+        research_enabled = bool(conn.get("research_enabled")) and \
+            authenticated and test_passed
+        # 'ready' is only ever shown after a real passed test.
+        display = conn["status"]
+        if display == "ready" and not (authenticated and test_passed):
+            display = "configured_unverified"
+        conn.update({
+            "configured": configured,
+            "credential_present": credential_present,
+            "authenticated": authenticated,
+            "connection_test_passed": test_passed,
+            "research_enabled": research_enabled,
+            "status": display,
+            "research_mode": "mock",  # until Phase 3/4 connectors land
+        })
         return conn

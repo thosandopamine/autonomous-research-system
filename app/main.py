@@ -6,8 +6,12 @@ Phase 4 real Claude. Sharing = taking the app itself.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
 import os
+import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Form, Request
@@ -19,6 +23,7 @@ from .connections import ConnectionCenter, ConnectionError_
 from .backup import BackupError, BackupService
 from .engine import ResearchSystem, WorkflowBlocked
 from .export_service import ExportService
+from .github_integration import GitHubError, GitHubIntegration
 from .models import EntityType
 from .modules import PermissionDenied
 
@@ -32,7 +37,25 @@ backups = BackupService(DB_PATH, DATA_DIR / "backups")
 owner_auth = OwnerAuth(DB_PATH)
 connections = ConnectionCenter(DB_PATH)
 connections.seed_sources()
-app = FastAPI(title="Autonomous Research System (SQLite)")
+github = GitHubIntegration(DB_PATH)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    """Backup scheduler lifecycle: start once on startup (backing up
+    immediately if overdue), stop cleanly on shutdown."""
+    interval = float(os.environ.get("ARS_BACKUP_INTERVAL_SECONDS", "86400"))
+    try:
+        backups.backup_if_overdue(interval)
+    except Exception as exc:  # surfaced in monitor, never blocks startup
+        backups.last_scheduler_error = str(exc)
+    backups.start_scheduler(interval)
+    yield
+    backups.stop_scheduler()
+
+
+app = FastAPI(title="Autonomous Research System (SQLite)",
+              lifespan=lifespan)
 
 CSS = """
 body{font-family:system-ui,sans-serif;background:#fff8f0;color:#3e3048;margin:0}
@@ -61,7 +84,8 @@ a.btn{display:inline-block;background:#8cc8ff;color:#fff;border-radius:16px;padd
 NAV = [("/", "Tổng quan"), ("/series", "Series"), ("/episodes", "Episodes"),
        ("/products", "Products"), ("/approvals", "Approval Center"),
        ("/automation", "Automation"), ("/connections", "Connection Center"),
-       ("/sources", "Source Registry"), ("/export", "Export Center"),
+       ("/sources", "Source Registry"), ("/github", "GitHub / Agents"),
+       ("/export", "Export Center"),
        ("/monitor", "System Monitor / Backup")]
 
 
@@ -75,15 +99,36 @@ def csrf_field(request):
 
 
 def require_owner(request, csrf_token=""):
-    """Authenticated owner username or an HTML login response."""
+    """Authenticated owner Principal or an HTML login response.
+    EVERY state-changing POST goes through this + CSRF."""
     try:
-        return owner_auth.authenticate(
+        return owner_auth.authenticate_principal(
             request.cookies.get("ars_session"), csrf_token,
             require_csrf=True), None
     except AuthError as exc:
         body = (f"<div class='card'>{esc(exc)}. "
                 "<a href='/login'>Đăng nhập chủ app</a></div>")
         return None, page("Cần đăng nhập", body, "/automation")
+
+
+def cookie_secure(request) -> bool:
+    """Secure cookies on HTTPS. Plain HTTP is only for explicit local
+    development (ARS_ALLOW_INSECURE_HTTP_LOCAL=1); otherwise cookies
+    are still marked Secure so they never travel over HTTP."""
+    if os.environ.get("ARS_COOKIE_SECURE") == "1":
+        return True
+    if request.url.scheme == "https":
+        return True
+    return os.environ.get("ARS_ALLOW_INSECURE_HTTP_LOCAL") != "1"
+
+
+def preauth_csrf_ok(request, csrf_token) -> bool:
+    """CSRF for pre-auth POSTs (/setup-owner, /login): double-submit
+    token issued by GET /login, compared in constant time."""
+    cookie = request.cookies.get("ars_preauth_csrf", "")
+    return bool(cookie and csrf_token) and hmac.compare_digest(
+        hashlib.sha256(cookie.encode()).hexdigest(),
+        hashlib.sha256(str(csrf_token).encode()).hexdigest())
 
 
 def page(title, body, active="/"):
@@ -106,7 +151,7 @@ def badge(entity_type, row):
             f"{esc(status)}</a>")
 
 
-def entity_table(entity_type):
+def entity_table(entity_type, request=None):
     rows = system.store.list_snapshots(entity_type)
     if entity_type == EntityType.EPISODE:
         rows = system.rank_episodes(rows)
@@ -126,30 +171,43 @@ def entity_table(entity_type):
             f"<td>{esc(r.get('workflow_status'))}</td>"
             f"<td>{badge(entity_type, r)}</td><td>{esc(r.get('score', ''))}</td>"
             f"<td><form method='post' action='/run/{entity_type.value}/{esc(r['id'])}'>"
+            f"{csrf_field(request) if request else ''}"
             "<button class='soft'>Chạy workflow</button></form></td></tr>")
     out.append("</table>")
     return "".join(out)
 
 
 @app.get("/login", response_class=HTMLResponse)
-def login_page():
+def login_page(request: Request):
+    token = secrets.token_urlsafe(32)
+    field = f"<input type='hidden' name='csrf_token' value='{token}'>"
     if not owner_auth.is_setup():
-        body = """<div class='card'><h3>Thiết lập chủ app (một lần)</h3>
-        <form method='post' action='/setup-owner'>
+        body = f"""<div class='card'><h3>Thiết lập chủ app (một lần)</h3>
+        <form method='post' action='/setup-owner'>{field}
         <input name='username' placeholder='Tên đăng nhập' required>
         <input name='password' type='password' placeholder='Mật khẩu (≥8 ký tự)' required>
         <button>Tạo tài khoản chủ app</button></form></div>"""
     else:
-        body = """<div class='card'><h3>Đăng nhập chủ app</h3>
-        <form method='post' action='/login'>
+        body = f"""<div class='card'><h3>Đăng nhập chủ app</h3>
+        <form method='post' action='/login'>{field}
         <input name='username' placeholder='Tên đăng nhập' required>
         <input name='password' type='password' placeholder='Mật khẩu' required>
         <button>Đăng nhập</button></form></div>"""
-    return page("Đăng nhập", body, "/login")
+    resp = page("Đăng nhập", body, "/login")
+    resp.set_cookie("ars_preauth_csrf", token, httponly=True,
+                    samesite="lax", secure=cookie_secure(request))
+    return resp
 
 
 @app.post("/setup-owner")
-def setup_owner(username: str = Form(...), password: str = Form(...)):
+def setup_owner(request: Request, username: str = Form(...),
+                password: str = Form(...), csrf_token: str = Form("")):
+    # Bootstrap route: no owner exists yet, so CSRF + one-time setup
+    # guard; once set up, setup is refused by OwnerAuth.
+    if not preauth_csrf_ok(request, csrf_token):
+        return page("CSRF không hợp lệ",
+                    "<div class='card'>CSRF token missing or invalid. "
+                    "<a href='/login'>Thử lại</a></div>", "/login")
     try:
         owner_auth.setup_owner(username, password)
     except AuthError as exc:
@@ -159,21 +217,32 @@ def setup_owner(username: str = Form(...), password: str = Form(...)):
 
 
 @app.post("/login")
-def login(username: str = Form(...), password: str = Form(...)):
+def login(request: Request, username: str = Form(...),
+          password: str = Form(...), csrf_token: str = Form("")):
+    if not preauth_csrf_ok(request, csrf_token):
+        return page("CSRF không hợp lệ",
+                    "<div class='card'>CSRF token missing or invalid. "
+                    "<a href='/login'>Thử lại</a></div>", "/login")
     try:
         session = owner_auth.login(username, password)
     except AuthError as exc:
         return page("Đăng nhập thất bại", f"<div class='card'>{esc(exc)}</div>",
                     "/login")
     resp = RedirectResponse("/automation", status_code=303)
+    secure = cookie_secure(request)
     resp.set_cookie("ars_session", session["session_token"],
-                    httponly=True, samesite="lax")
-    resp.set_cookie("ars_csrf", session["csrf_token"], samesite="lax")
+                    httponly=True, samesite="lax", secure=secure)
+    resp.set_cookie("ars_csrf", session["csrf_token"], samesite="lax",
+                    secure=secure)
+    resp.delete_cookie("ars_preauth_csrf")
     return resp
 
 
 @app.post("/logout")
-def logout(request: Request):
+def logout(request: Request, csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
     owner_auth.logout(request.cookies.get("ars_session"))
     resp = RedirectResponse("/login", status_code=303)
     resp.delete_cookie("ars_session"); resp.delete_cookie("ars_csrf")
@@ -181,7 +250,7 @@ def logout(request: Request):
 
 
 @app.get("/", response_class=HTMLResponse)
-def overview():
+def overview(request: Request):
     counts = {t.value: len(system.store.list_snapshots(t)) for t in EntityType}
     waiting = sum(1 for t in EntityType for r in system.store.list_snapshots(t)
                   if r.get("approval_status") == "pending"
@@ -195,7 +264,7 @@ def overview():
                              ("Chờ Káo duyệt", waiting)])
     body = f"""<p class='muted'>Nhập keyword, Cạp Cạp lo phần còn lại.
     Research hiện là MOCK; nguồn thật Phase 3, Claude thật Phase 4.</p>
-    <div class='card'><form method='post' action='/keyword'>
+    <div class='card'><form method='post' action='/keyword'>{csrf_field(request)}
     <input name='keyword' size='48' placeholder='Nhập keyword… ví dụ: Tết cổ truyền' required>
     <button>Bắt đầu nghiên cứu</button></form></div>
     <div class='cards'>{cards}</div>
@@ -205,15 +274,16 @@ def overview():
 
 
 @app.get("/series", response_class=HTMLResponse)
-def series_page():
+def series_page(request: Request):
     return page("Series", "<p class='muted'>Mỗi Series là một mạch nghiên cứu lớn.</p>"
-                + entity_table(EntityType.SERIES), "/series")
+                + entity_table(EntityType.SERIES, request), "/series")
 
 
 @app.get("/episodes", response_class=HTMLResponse)
-def episodes_page():
+def episodes_page(request: Request):
     body = ("<p class='muted'>Editorial và Commercial luôn tách riêng; "
-            "xếp hạng chỉ theo Editorial.</p>" + entity_table(EntityType.EPISODE))
+            "xếp hạng chỉ theo Editorial.</p>"
+            + entity_table(EntityType.EPISODE, request))
     for r in system.rank_episodes():
         body += (f"<div class='card'><b>{esc(r.get('title'))}</b>"
                  f"<p>Editorial {esc(r.get('editorial_score'))}: "
@@ -226,9 +296,10 @@ def episodes_page():
 
 
 @app.get("/products", response_class=HTMLResponse)
-def products_page():
+def products_page(request: Request):
     return page("Products", "<p class='muted'>Sản phẩm liên kết nhiều Episode; "
-                "duyệt độc lập với Episode.</p>" + entity_table(EntityType.PRODUCT),
+                "duyệt độc lập với Episode.</p>"
+                + entity_table(EntityType.PRODUCT, request),
                 "/products")
 
 
@@ -369,7 +440,16 @@ def connections_page(request: Request):
     hoặc mock/thủ công. Research hiện vẫn MOCK.</p>
     <div class='card'><b>Trạng thái:</b> mode {esc(status['mode'])} ·
     {esc(status['status'])} · tài khoản {esc(status['account_label'])}
-    · secret_ref {esc(status['secret_ref'])}</div>
+    · secret_ref {esc(status['secret_ref'])}<br>
+    <span class='muted'>configured {esc(status['configured'])} ·
+    credential_present {esc(status['credential_present'])} ·
+    authenticated {esc(status['authenticated'])} ·
+    connection_test_passed {esc(status['connection_test_passed'])} ·
+    research_enabled {esc(status['research_enabled'])} ·
+    test gần nhất {esc(status['last_test_at'])}
+    {esc(status['last_test_result'])}</span>
+    <form method='post' action='/connections/test'>{csrf_field(request)}
+    <button class='soft'>Kiểm tra kết nối</button></form></div>
     <div class='card'><h3>Cấu hình kết nối</h3>
     <form method='post' action='/connections'>{csrf_field(request)}
     <select name='mode'><option value='mock'>Mock</option>
@@ -392,7 +472,7 @@ def configure_connection(request: Request, mode: str = Form(...),
                          secret_ref: str = Form(""),
                          browser_logged_in: str = Form(""),
                          csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     try:
@@ -401,6 +481,15 @@ def configure_connection(request: Request, mode: str = Form(...),
     except ConnectionError_ as exc:
         return page("Cấu hình không hợp lệ",
                     f"<div class='card'>{esc(exc)}</div>", "/connections")
+    return RedirectResponse("/connections", status_code=303)
+
+
+@app.post("/connections/test")
+def test_connection(request: Request, csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    connections.test_connection()
     return RedirectResponse("/connections", status_code=303)
 
 
@@ -413,12 +502,99 @@ def sources_page():
         f"<tr><td><b>{esc(s['name'])}</b><br><span class='muted'>"
         f"{esc(s['purpose'])}</span></td><td>{esc(s['access_method'])}</td>"
         f"<td>{esc(s['api_status'])}</td><td>{esc(s['terms'])}</td>"
-        f"<td>{esc(s['retention'])}</td><td>{esc(s['status'])}</td></tr>"
+        f"<td>{esc(s['retention'])}</td><td>{esc(s['status'])}</td>"
+        f"<td>{esc(s.get('provenance_label'))}<br><span class='muted'>"
+        f"{esc(s.get('metric_kind'))} · {esc(s.get('pricing'))}</span></td></tr>"
         for s in connections.list_sources())
+    body += ("<p class='muted'>GMV ước tính (PROVIDER_ESTIMATE) tách "
+             "riêng khỏi doanh thu thật (PLATFORM/NETWORK_REPORTED). "
+             "Nguồn trả phí ở pending_access, chưa mua.</p>")
     body += ("<table><tr><th>Nguồn</th><th>Truy cập</th><th>API</th>"
-             "<th>Điều khoản</th><th>Lưu trữ</th><th>Trạng thái</th></tr>"
+             "<th>Điều khoản</th><th>Lưu trữ</th><th>Trạng thái</th>"
+             "<th>Provenance</th></tr>"
              + rows + "</table>")
     return page("Source Registry", body, "/sources")
+
+
+@app.get("/github", response_class=HTMLResponse)
+def github_page(request: Request):
+    """Repo pre-integrated: public read without login; write needs a
+    one-time token reference. Pinned commit = last reviewed code."""
+    info = github.overview()
+    body = f"""<p class='muted'>Repo gắn sẵn trong app — thẩy app vào là
+    tự nhận repo, tự chạy theo code đã duyệt. Đọc public không cần đăng
+    nhập; ghi (tạo issue giao việc) cần đăng nhập GitHub một lần.</p>
+    <div class='card'><b><a href='{esc(info['repo_url'])}'>{esc(info['repo'])}</a></b>
+    · {esc(info['visibility'])} · online {esc(info['online'])}
+    {esc(info['error'])}<br><span class='muted'>Phiên bản code đã duyệt
+    (pinned): {esc(info['pinned_commit'][:12])} · commit mới nhất:
+    {esc(info['latest_commit'][:12])} · pinned là mới nhất:
+    {esc(info.get('pinned_is_latest'))} · ghi: configured
+    {esc(info['write_configured'])}, credential
+    {esc(info['write_credential_present'])}</span></div>"""
+    body += "<h2>Commits gần nhất</h2>"
+    for c in info["commits"] or []:
+        body += (f"<div class='card'><b>{esc(c['sha'])}</b> "
+                 f"{esc(c['message'])} <span class='muted'>"
+                 f"{esc(c['author'])} · {esc(c['date'])}"
+                 f"{' · PINNED' if c['pinned'] else ''}</span></div>")
+    if not info["commits"]:
+        body += "<div class='card muted'>(chưa đọc được — offline hoặc API lỗi; app vẫn chạy theo pinned commit)</div>"
+    body += "<h2>Issues</h2>"
+    for i in info["issues"]:
+        body += (f"<div class='card'>#{esc(i['number'])} "
+                 f"<a href='{esc(i['url'])}'>{esc(i['title'])}</a> "
+                 f"<span class='muted'>{esc(i['state'])} · {esc(i['author'])}</span></div>")
+    body += "<h2>Pull Requests</h2>"
+    for pr in info["pull_requests"]:
+        body += (f"<div class='card'>#{esc(pr['number'])} "
+                 f"<a href='{esc(pr['url'])}'>{esc(pr['title'])}</a> "
+                 f"<span class='muted'>{esc(pr['state'])} · {esc(pr['author'])}</span></div>")
+    body += "<h2>Comments gần nhất</h2>"
+    for c in info["comments"]:
+        body += (f"<div class='card'><b>{esc(c['author'])}</b> "
+                 f"{esc(c['body'])} <span class='muted'>{esc(c['created_at'])}</span></div>")
+    body += f"""<div class='card'><h3>Đăng nhập GitHub để ghi (một lần)</h3>
+    <form method='post' action='/github/configure'>{csrf_field(request)}
+    <input name='account_label' placeholder='Nhãn tài khoản GitHub'>
+    <input name='secret_ref' placeholder='env:GITHUB_TOKEN hoặc vault:github'>
+    <button>Lưu tham chiếu token</button></form>
+    <p class='muted'>Không dán token vào đây; chỉ tham chiếu kho an toàn.</p></div>
+    <div class='card'><h3>Giao việc cho Nong/Claude (tạo issue)</h3>
+    <form method='post' action='/github/issues'>{csrf_field(request)}
+    <input name='title' size='48' placeholder='Tiêu đề nhiệm vụ' required>
+    <input name='body' size='48' placeholder='Nội dung'>
+    <button>Tạo issue</button></form></div>"""
+    return page("GitHub / Agents", body, "/github")
+
+
+@app.post("/github/configure")
+def github_configure(request: Request, account_label: str = Form(""),
+                     secret_ref: str = Form(""),
+                     csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    try:
+        github.configure_write_auth(secret_ref, account_label)
+    except GitHubError as exc:
+        return page("Cấu hình GitHub không hợp lệ",
+                    f"<div class='card'>{esc(exc)}</div>", "/github")
+    return RedirectResponse("/github", status_code=303)
+
+
+@app.post("/github/issues")
+def github_create_issue(request: Request, title: str = Form(...),
+                        body: str = Form(""), csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    try:
+        github.create_issue(title, body)
+    except GitHubError as exc:
+        return page("Chưa tạo được issue",
+                    f"<div class='card'>{esc(exc)}</div>", "/github")
+    return RedirectResponse("/github", status_code=303)
 
 
 @app.get("/monitor", response_class=HTMLResponse)
@@ -426,6 +602,13 @@ def monitor(request: Request):
     health = system.adapter.health_check() \
         if hasattr(system.adapter, "health_check") else {}
     body = f"<div class='card'><b>Storage</b><p class='muted'>{esc(health)}</p></div>"
+    sched = backups.scheduler_status()
+    body += (f"<div class='card'><b>Backup scheduler</b><p class='muted'>"
+             f"running {esc(sched['running'])} · mỗi "
+             f"{esc(sched['interval_seconds'])}s · backup gần nhất "
+             f"{esc(sched['last_backup_at'])} · lỗi "
+             f"{esc(sched['last_error'])} · {esc(sched['backup_count'])} bản"
+             "</p></div>")
     body += f"""<div class='card'><h3>Backup</h3>
     <form method='post' action='/backup'>{csrf_field(request)}<button>Tạo backup</button></form>"""
     for b in backups.list_backups():
@@ -443,7 +626,11 @@ def monitor(request: Request):
 
 
 @app.post("/keyword")
-def start_keyword(keyword: str = Form(...)):
+def start_keyword(request: Request, keyword: str = Form(...),
+                  csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
     try:
         system.start_from_keyword(keyword)
     except ValueError as exc:
@@ -452,7 +639,11 @@ def start_keyword(keyword: str = Form(...)):
 
 
 @app.post("/run/{entity_type}/{entity_id}")
-def run(entity_type: str, entity_id: str):
+def run(request: Request, entity_type: str, entity_id: str,
+        csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
     try:
         system.run_workflow(EntityType(entity_type), entity_id)
     except (WorkflowBlocked, KeyError) as exc:
@@ -464,7 +655,7 @@ def run(entity_type: str, entity_id: str):
 def decide(request: Request, entity_type: str, entity_id: str,
            decision: str = Form(...), note: str = Form(""),
            csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     try:
@@ -488,7 +679,7 @@ def create_policy(request: Request, entity_type: str = Form(...),
                   min_evidence_count: str = Form(""),
                   auto_approve: str = Form(""), auto_run: str = Form(""),
                   csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     conditions = {}
@@ -508,14 +699,14 @@ def authorize_policy(request: Request, policy_id: str,
                      scope_auto_run: str = Form(""),
                      effective_until: str = Form(""),
                      csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     scopes = [name for name, flag in
               (("auto_approve", scope_auto_approve),
                ("auto_run", scope_auto_run)) if flag == "1"]
     try:
-        policies.authorize(policy_id, approved_by=username, scopes=scopes,
+        policies.authorize(policy_id, principal=principal, scopes=scopes,
                            mode="live", effective_until=effective_until)
     except (KeyError, ValueError) as exc:
         return page("Cấp quyền thất bại", f"<div class='card'>{esc(exc)}</div>",
@@ -526,7 +717,7 @@ def authorize_policy(request: Request, policy_id: str,
 @app.post("/automation/policy/{policy_id}/disable")
 def disable_policy(request: Request, policy_id: str,
                    csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     policies.disable_policy(policy_id)
@@ -536,7 +727,7 @@ def disable_policy(request: Request, policy_id: str,
 @app.post("/automation/kill-switch")
 def kill_switch(request: Request, scope: str = Form(...),
                 on: str = Form(...), csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     policies.set_kill_switch(scope, on == "1")
@@ -546,7 +737,7 @@ def kill_switch(request: Request, scope: str = Form(...),
 @app.post("/automation/evaluate/{entity_type}/{entity_id}")
 def evaluate(request: Request, entity_type: str, entity_id: str,
              csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     policies.evaluate_and_act(system, EntityType(entity_type), entity_id)
@@ -555,7 +746,7 @@ def evaluate(request: Request, entity_type: str, entity_id: str,
 
 @app.post("/backup")
 def make_backup(request: Request, csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     backups.backup()
@@ -565,12 +756,15 @@ def make_backup(request: Request, csrf_token: str = Form("")):
 @app.post("/restore")
 def restore(request: Request, path: str = Form(...),
             csrf_token: str = Form("")):
-    username, err = require_owner(request, csrf_token)
+    principal, err = require_owner(request, csrf_token)
     if err:
         return err
     try:
-        backups.restore(path, on_restored=system.reload_from_disk)
-    except BackupError as exc:
+        backups.restore(
+            path, before_swap=system.close_storage,
+            on_restored=system.reload_from_disk,
+            health_check=lambda: system.adapter.health_check())
+    except Exception as exc:
         return page("Khôi phục thất bại", f"<div class='card'>{esc(exc)}</div>",
                     "/monitor")
     return RedirectResponse("/monitor", status_code=303)

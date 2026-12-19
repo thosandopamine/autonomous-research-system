@@ -142,6 +142,15 @@ class ApprovalService:
             raise ValueError("decision must be approved, rejected or revision_requested")
         if not self.system.store.get_snapshot(entity_type, entity_id):
             raise KeyError(f"{entity_type.value} {entity_id} not found")
+        # DECISION may cite ONLY Mu-confirmed evidence IDs.
+        confirmed = set(self.system.store.verified_evidence_log_ids(
+            entity_type, entity_id))
+        cited = list(evidence_log_ids or [])
+        outside = [i for i in cited if i not in confirmed]
+        if outside:
+            raise ValueError(
+                f"evidence_log_ids outside Mu-confirmed set: {outside}")
+        evidence_log_ids = cited
         workflow_status = {"approved": "completed", "rejected": "paused",
                            "revision_requested": "paused"}[decision]
         log = ResearchLog(
@@ -198,6 +207,15 @@ class ResearchSystem:
     def recover(self):
         return self.store.recover_all()
 
+    def close_storage(self) -> None:
+        """Checkpoint WAL and close the live adapter (pre-restore swap)."""
+        try:
+            self.adapter.connection.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        self.adapter.close()
+
     def reload_from_disk(self) -> None:
         """Close and reopen storage/services on the same DB path.
         Used after restore so this ResearchSystem instance reads and
@@ -214,6 +232,9 @@ class ResearchSystem:
         self.approvals = ApprovalService(self)
         self.links = ProductIdsLinkRepository(self)
         self.recover()
+        health = self.adapter.health_check()
+        if not health.get("ok"):
+            raise RuntimeError(f"post-restore health check failed: {health}")
 
     # -- entity creation (creation itself is a log; snapshot is projection) --
     def _create_entity(self, entity_type, title, extra_snapshot, idea=""):
@@ -392,7 +413,8 @@ class ResearchSystem:
             if validation["accepted"]:
                 self._log_mu_analysis(
                     run_id, entity_type, entity_id, "mu_validation", parent_log_id,
-                    {"task_id": task.task_id, "validation": validation},
+                    {"task_id": task.task_id, "validation": validation,
+                     "confirmed_evidence_log_ids": [parent_log_id]},
                     {"research_status": "evidence_ready", "workflow_status": "running"})
                 return result, evidence_ids, parent_log_id
             if exhausted:
@@ -403,6 +425,7 @@ class ResearchSystem:
                 self._log_mu_analysis(
                     run_id, entity_type, entity_id, "mu_validation", parent_log_id,
                     {"task_id": task.task_id, "validation": validation,
+                     "confirmed_evidence_log_ids": [],
                      "outcome": "insufficient_data"},
                     {"research_status": "needs_more_research",
                      "workflow_status": "paused",

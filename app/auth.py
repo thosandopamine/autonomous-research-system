@@ -18,6 +18,21 @@ from pathlib import Path
 SESSION_TTL_HOURS = 12
 
 
+class Principal:
+    """Authenticated owner identity. Only OwnerAuth creates valid ones;
+    authorization services verify the session still exists in the DB,
+    so a free-form username string can never impersonate the owner."""
+
+    def __init__(self, username: str, session_token_hash: str,
+                 auth_method: str = "owner_session"):
+        self.username = username
+        self.session_token_hash = session_token_hash
+        self.auth_method = auth_method
+
+    def __repr__(self):
+        return f"Principal({self.username!r}, {self.auth_method!r})"
+
+
 class AuthError(Exception):
     pass
 
@@ -94,10 +109,10 @@ class OwnerAuth:
         finally:
             conn.close()
 
-    def authenticate(self, session_token: str | None,
-                     csrf_token: str | None = None,
-                     require_csrf: bool = False) -> str:
-        """Return the authenticated owner username or raise AuthError."""
+    def authenticate_principal(self, session_token: str | None,
+                               csrf_token: str | None = None,
+                               require_csrf: bool = False) -> Principal:
+        """Return the authenticated Principal or raise AuthError."""
         if not session_token:
             raise AuthError("login required")
         conn = self._conn()
@@ -117,7 +132,41 @@ class OwnerAuth:
                 if not csrf_token or not hmac.compare_digest(
                         _hash_token(csrf_token), row["csrf_hash"]):
                     raise AuthError("CSRF token missing or invalid")
-            return row["username"]
+            return Principal(row["username"], _hash_token(session_token))
+        finally:
+            conn.close()
+
+    def authenticate(self, session_token: str | None,
+                     csrf_token: str | None = None,
+                     require_csrf: bool = False) -> str:
+        return self.authenticate_principal(
+            session_token, csrf_token, require_csrf).username
+
+    def verify_principal(self, principal) -> Principal:
+        """Re-verify a Principal against the live session table."""
+        if not isinstance(principal, Principal):
+            raise AuthError(
+                "authorization requires an authenticated Principal "
+                "from OwnerAuth, not a free-form username")
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM owner_sessions WHERE token_hash=?",
+                (principal.session_token_hash,)).fetchone()
+            if row is None or row["username"] != principal.username:
+                raise AuthError("principal session is not valid")
+            if datetime.fromisoformat(row["expires_at"]) < \
+                    datetime.now(timezone.utc):
+                raise AuthError("principal session expired")
+            return principal
+        finally:
+            conn.close()
+
+    def revoke_all_sessions(self) -> None:
+        conn = self._conn()
+        try:
+            conn.execute("DELETE FROM owner_sessions")
+            conn.commit()
         finally:
             conn.close()
 

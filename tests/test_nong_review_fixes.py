@@ -25,6 +25,31 @@ from app.storage import VerificationError
 def system(tmp_path):
     return ResearchSystem.from_data_dir(tmp_path / "data")
 
+def _principal(system, username="kao"):
+    from app.auth import OwnerAuth
+    auth = OwnerAuth(system.adapter.db_path)
+    if not auth.is_setup():
+        auth.setup_owner(username, "mat-khau-dai")
+    session = auth.login(username, "mat-khau-dai")
+    return auth.authenticate_principal(session["session_token"],
+                                       session["csrf_token"],
+                                       require_csrf=True)
+
+
+def _owner_login(client, username="kao", password="mat-khau-dai"):
+    import os
+    os.environ["ARS_ALLOW_INSECURE_HTTP_LOCAL"] = "1"  # local HTTP tests
+    client.get("/login")
+    client.post("/setup-owner", data={
+        "username": username, "password": password,
+        "csrf_token": client.cookies.get("ars_preauth_csrf")})
+    client.get("/login")
+    client.post("/login", data={
+        "username": username, "password": password,
+        "csrf_token": client.cookies.get("ars_preauth_csrf")})
+    return client.cookies.get("ars_csrf")
+
+
 
 def _live_policy(system, entity="series", conditions=None, **kw):
     engine = PolicyEngine(system.adapter.db_path)
@@ -35,13 +60,15 @@ def _live_policy(system, entity="series", conditions=None, **kw):
 
 def test_authorize_requires_authenticated_identity_and_scopes(system):
     engine, policy = _live_policy(system, auto_approve=True, auto_run=True)
-    with pytest.raises(ValueError):
-        engine.authorize(policy["policy_id"], approved_by="",
-                         scopes=["auto_approve"])
-    with pytest.raises(ValueError):  # scope not enabled on policy
+    with pytest.raises(ValueError):  # free-form string rejected
         engine.authorize(policy["policy_id"], approved_by="kao",
+                         scopes=["auto_approve"])
+    with pytest.raises(ValueError):  # no principal rejected
+        engine.authorize(policy["policy_id"], scopes=["auto_approve"])
+    with pytest.raises(ValueError):  # scope not enabled on policy
+        engine.authorize(policy["policy_id"], principal=_principal(system),
                          scopes=["bogus"])
-    granted = engine.authorize(policy["policy_id"], approved_by="kao",
+    granted = engine.authorize(policy["policy_id"], principal=_principal(system),
                                scopes=["auto_approve"])
     assert granted["approved_by"] == "kao"
     assert json.loads(granted["authorized_scope"]) == ["auto_approve"]
@@ -54,7 +81,7 @@ def test_authorize_requires_authenticated_identity_and_scopes(system):
 def test_policy_hash_tamper_and_update_void_authorization(system):
     series = system.start_from_keyword("Hash tamper")
     engine, policy = _live_policy(system, auto_approve=True)
-    engine.authorize(policy["policy_id"], approved_by="kao",
+    engine.authorize(policy["policy_id"], principal=_principal(system),
                      scopes=["auto_approve"])
     conn = sqlite3.connect(system.adapter.db_path)
     conn.execute("UPDATE automation_policies SET conditions_json=? "
@@ -66,7 +93,7 @@ def test_policy_hash_tamper_and_update_void_authorization(system):
     assert "policy_hash_tampered" in result["evaluations"][0]["reason"]
     # Legit update: version+hash change, authorization voided.
     engine2, policy2 = _live_policy(system, auto_approve=True)
-    engine2.authorize(policy2["policy_id"], approved_by="kao",
+    engine2.authorize(policy2["policy_id"], principal=_principal(system),
                       scopes=["auto_approve"])
     updated = engine2.update_policy(policy2["policy_id"],
                                     conditions={"min_score": 10})
@@ -80,7 +107,7 @@ def test_authorization_effective_window_fail_closed(system):
     series = system.start_from_keyword("Hết hạn")
     engine, policy = _live_policy(system, auto_approve=True)
     past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    engine.authorize(policy["policy_id"], approved_by="kao",
+    engine.authorize(policy["policy_id"], principal=_principal(system),
                      scopes=["auto_approve"], effective_until=past)
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
     assert result["snapshot"]["approval_status"] == "pending"
@@ -90,7 +117,7 @@ def test_authorization_effective_window_fail_closed(system):
 def test_evidence_provenance_in_automation_decision(system):
     series = system.start_from_keyword("Bằng chứng")
     engine, policy = _live_policy(system, auto_approve=True)
-    engine.authorize(policy["policy_id"], approved_by="kao",
+    engine.authorize(policy["policy_id"], principal=_principal(system),
                      scopes=["auto_approve"])
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
     assert result["snapshot"]["approval_status"] == "approved"
@@ -109,7 +136,7 @@ def test_evidence_provenance_in_automation_decision(system):
 def test_scope_separation_auto_run_without_auto_approve(system):
     series = system.start_from_keyword("Chỉ auto run")
     engine, policy = _live_policy(system, auto_approve=False, auto_run=True)
-    engine.authorize(policy["policy_id"], approved_by="kao",
+    engine.authorize(policy["policy_id"], principal=_principal(system),
                      scopes=["auto_run"])
     # Not approved yet: auto_run alone must not approve or develop.
     result = engine.evaluate_and_act(system, EntityType.SERIES, series["id"])
@@ -237,14 +264,16 @@ def test_connection_center_modes_and_secret_ref(system, monkeypatch):
     assert center.status()["mode"] == "mock"
     browser = center.configure("browser", "Claude của Káo",
                                browser_logged_in=True)
-    assert browser["status"] == "ready"
+    assert browser["status"] == "configured_unverified"
+    assert not browser["authenticated"] and not browser["research_enabled"]
     with pytest.raises(ConnectionError_):
         center.configure("api", secret_ref="sk-ant-plaintext-key")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     api = center.configure("api", secret_ref="env:ANTHROPIC_API_KEY")
     assert api["status"] == "needs_secret"
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-only")
-    assert center.status()["status"] == "ready"
+    assert center.status()["status"] == "configured_unverified"
+    assert center.status()["credential_present"]
     # Plaintext key never stored.
     conn = sqlite3.connect(system.adapter.db_path)
     stored = conn.execute(
@@ -260,7 +289,8 @@ def test_source_registry_tiktok_facebook_priority(system):
             "openalex"} <= set(ids)
     for s in sources:
         assert s["access_method"] and s["terms"] and s["retention"]
-        assert s["status"] == "planned"
+        assert s["status"] in ("planned", "pending_access")
+        assert s["provenance_label"] and s["metric_kind"]
 
 
 def test_export_bundle_share_app_only(system):
@@ -292,11 +322,7 @@ def test_ui_authorize_requires_login_and_csrf(tmp_path, monkeypatch):
     assert "Đăng nhập" in resp.text or "login" in resp.text.lower()
     assert main.policies.get_policy(policy["policy_id"])["mode"] == "shadow"
     # Setup + login, then authorize with CSRF succeeds as the owner.
-    client.post("/setup-owner", data={"username": "kao",
-                                      "password": "mat-khau-dai"})
-    client.post("/login", data={"username": "kao",
-                                "password": "mat-khau-dai"})
-    csrf = client.cookies.get("ars_csrf")
+    csrf = _owner_login(client)
     resp = client.post(url, data={"scope_auto_approve": "1",
                                   "csrf_token": csrf},
                        follow_redirects=False)
