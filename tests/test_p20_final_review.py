@@ -623,10 +623,57 @@ def test_write_boundary_master_requires_both_grants():
 def test_write_boundary_mutated_expected_title_guard_refuses_no_write():
     transport = TrackingTransport(title="ARS_MASTER")
     adapter = GoogleSheetsAdapter("master-id", transport=transport)
-    adapter.expected_title = "ARS_MASTER"  # post-construction tampering
-    with pytest.raises(Exception, match="locked identity"):
+    # Post-construction tampering is refused outright (read-only property).
+    with pytest.raises(AttributeError, match="locked at construction"):
+        adapter.expected_title = "ARS_MASTER"
+    assert adapter.expected_title == TEST_SPREADSHEET_TITLE
+    with pytest.raises(Exception, match="locked title"):
         adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
-    assert transport.calls == 0
+    assert transport.write_calls == 0
+
+
+@pytest.mark.parametrize("attr,value", [
+    ("allow_master", True),
+    ("expected_title", "ARS_MASTER"),
+])
+def test_write_boundary_single_attr_mutation_blocked(attr, value):
+    # Nong P0: each public identity attribute is individually read-only,
+    # via normal assignment and via object.__setattr__.
+    transport = TrackingTransport(title="ARS_MASTER")
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    with pytest.raises(AttributeError, match="locked at construction"):
+        setattr(adapter, attr, value)
+    with pytest.raises(AttributeError, match="locked at construction"):
+        object.__setattr__(adapter, attr, value)
+    assert adapter.allow_master is False
+    assert adapter.expected_title == TEST_SPREADSHEET_TITLE
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
+    assert transport.write_calls == 0
+
+
+def test_write_boundary_simultaneous_mutation_cannot_bypass_to_master():
+    # Nong P0: the exact bypass -- construct in test mode, then flip BOTH
+    # allow_master=True and expected_title="ARS_MASTER" so a guard reading
+    # public attributes would compute required_title == ARS_MASTER and
+    # allow writing a Master-titled spreadsheet. Locked identity must win.
+    transport = TrackingTransport(title="ARS_MASTER")
+    adapter = GoogleSheetsAdapter("master-id", transport=transport)
+    for setter in (setattr, object.__setattr__):
+        with pytest.raises(AttributeError, match="locked at construction"):
+            setter(adapter, "allow_master", True)
+        with pytest.raises(AttributeError, match="locked at construction"):
+            setter(adapter, "expected_title", "ARS_MASTER")
+    # Even planting instance-dict entries under the public names cannot
+    # shadow the read-only properties or the locked identity.
+    adapter.__dict__["allow_master"] = True
+    adapter.__dict__["expected_title"] = "ARS_MASTER"
+    assert adapter.allow_master is False
+    assert adapter.expected_title == TEST_SPREADSHEET_TITLE
+    assert adapter.config["allow_master"] is False
+    assert adapter.config["expected_title"] == TEST_SPREADSHEET_TITLE
+    with pytest.raises(Exception, match="locked title"):
+        adapter.upsert_snapshot("SERIES", {"id": "ser_1", "title": "T"})
     assert transport.write_calls == 0
 
 

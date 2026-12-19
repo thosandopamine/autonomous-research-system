@@ -16,8 +16,12 @@ Guardrails:
   expected_title == MASTER_SPREADSHEET_TITLE (ARS_MASTER). Any other
   expected_title is refused at construction, before any transport call,
   and _guard_write re-validates identity + actual title before writing.
-  The v1 test spreadsheet is never reused or repaired. Automated tests
-  therefore cannot write a Master sheet by relabelling expected_title.
+  Identity/grant are locked at construction in a frozen _WriteIdentity;
+  public allow_master/expected_title are read-only properties reflecting
+  that locked identity, so post-construction mutation (including setting
+  both together) cannot widen the grant. The v1 test spreadsheet is
+  never reused or repaired. Automated tests therefore cannot write a
+  Master sheet by relabelling expected_title.
 - Schema mismatch (missing/extra tabs, wrong headers) raises
   SchemaMismatchError; the adapter never auto-fixes spreadsheet structure.
 """
@@ -26,6 +30,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -127,6 +132,34 @@ class CliSheetsTransport:
         return None
 
 
+@dataclass(frozen=True)
+class _WriteIdentity:
+    """Write grant locked at adapter construction (Nong P0).
+
+    _guard_write decides ONLY from this frozen identity, never from the
+    public mutable-looking attributes. allow_master/expected_title on the
+    adapter are read-only properties reflecting this object.
+    """
+
+    allow_master: bool
+    expected_title: str
+
+    @property
+    def required_title(self) -> str:
+        return (MASTER_SPREADSHEET_TITLE if self.allow_master
+                else TEST_SPREADSHEET_TITLE)
+
+    def validate(self) -> None:
+        if type(self.allow_master) is not bool or \
+                self.expected_title != self.required_title:
+            raise StoreError(
+                f"refusing to write: locked write identity "
+                f"(allow_master={self.allow_master!r}, "
+                f"expected_title={self.expected_title!r}) is not a "
+                f"canonical grant; required locked title is "
+                f"{self.required_title!r}")
+
+
 class GoogleSheetsAdapter:
     """ResearchStore-facing adapter with the FakeSheetsAdapter interface:
     append_logs / find_log_by_dedupe / list_logs / get_snapshot /
@@ -141,6 +174,8 @@ class GoogleSheetsAdapter:
         # allow_master=False locks to the test v2 identity; Master requires
         # the separate explicit grant allow_master=True together with the
         # canonical Master title. Refuse before any transport call/write.
+        if type(allow_master) is not bool:
+            raise ValueError("allow_master must be a bool grant")
         required_title = (MASTER_SPREADSHEET_TITLE if allow_master
                           else TEST_SPREADSHEET_TITLE)
         if expected_title != required_title:
@@ -155,17 +190,49 @@ class GoogleSheetsAdapter:
                    f"expected_title={MASTER_SPREADSHEET_TITLE!r}"))
         self.spreadsheet_id = spreadsheet_id
         self.transport = transport or CliSheetsTransport()
-        self.expected_title = expected_title
-        self.allow_master = allow_master
+        # P0: lock identity/grant NOW. Every write path verifies against
+        # this frozen object only; public attributes below are read-only
+        # views and cannot widen the grant after construction.
+        self._write_identity = _WriteIdentity(
+            allow_master=allow_master, expected_title=expected_title)
         self._metadata: dict | None = None
         self._schema_checked = False
         self._cache: dict[str, list[tuple[int, dict]]] = {}
         self.schema_version = SCHEMA_VERSION
-        # Adapter config/metadata (no credentials, ever).
-        self.config = {"spreadsheet_id": spreadsheet_id,
-                       "expected_title": expected_title,
-                       "allow_master": allow_master,
-                       "schema_version": SCHEMA_VERSION}
+
+    # -- locked write identity (read-only public views) -----------------------
+    @property
+    def allow_master(self) -> bool:
+        return self._write_identity.allow_master
+
+    @allow_master.setter
+    def allow_master(self, value) -> None:
+        raise AttributeError(
+            "allow_master is locked at construction; create a new adapter "
+            "with the explicit Master grant instead")
+
+    @property
+    def expected_title(self) -> str:
+        return self._write_identity.expected_title
+
+    @expected_title.setter
+    def expected_title(self, value) -> None:
+        raise AttributeError(
+            "expected_title is locked at construction; create a new "
+            "adapter with the canonical identity instead")
+
+    @property
+    def config(self) -> dict:
+        # Adapter config/metadata (no credentials, ever). Fresh copy from
+        # the locked identity; mutating it cannot affect the grant.
+        return {"spreadsheet_id": self.spreadsheet_id,
+                "expected_title": self._write_identity.expected_title,
+                "allow_master": self._write_identity.allow_master,
+                "schema_version": self.schema_version}
+
+    @config.setter
+    def config(self, value) -> None:
+        raise AttributeError("config is derived from the locked identity")
 
     # -- metadata / schema / guardrails --------------------------------------
     @property
@@ -212,25 +279,21 @@ class GoogleSheetsAdapter:
         self._schema_checked = True
 
     def _guard_write(self) -> None:
-        # Defense in depth: re-validate the locked identity in case the
-        # adapter attributes were mutated after construction. This check
-        # runs before any transport call.
-        required_title = (MASTER_SPREADSHEET_TITLE if self.allow_master
-                          else TEST_SPREADSHEET_TITLE)
-        if self.expected_title != required_title:
-            raise StoreError(
-                f"refusing to write: expected_title "
-                f"{self.expected_title!r} does not match the locked "
-                f"identity {required_title!r} for "
-                f"allow_master={self.allow_master}")
+        # P0: decide ONLY from the identity locked at construction.
+        # Public allow_master/expected_title are read-only views; even
+        # tampering with instance __dict__ entries under those names
+        # cannot change this decision.
+        identity = self._write_identity
+        identity.validate()
         # Schema mismatch refuses writes and is never auto-fixed, Master
         # included.
         self.ensure_schema()
-        if self.title != self.expected_title:
+        if self.title != identity.expected_title:
             raise StoreError(
                 f"refusing to write spreadsheet titled {self.title!r}: "
-                f"expected locked title {self.expected_title!r} "
-                "(Master requires allow_master=True with "
+                f"expected locked title {identity.expected_title!r} "
+                "(Master requires a new adapter constructed with "
+                "allow_master=True and "
                 f"expected_title={MASTER_SPREADSHEET_TITLE!r})")
 
     # -- table reads (cached; invalidated by own writes) ----------------------

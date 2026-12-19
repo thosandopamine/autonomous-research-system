@@ -176,3 +176,37 @@ Kết quả: `.venv/bin/python -m pytest -q` → **164 passed, 1 skipped**
 
 Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
 spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.
+
+## P0 re-review fix — mutable write identity bypass (đợt mới nhất)
+
+Nong chỉ ra `_guard_write()` tính `required_title` từ `self.allow_master`
+rồi so `self.expected_title` — cả hai public mutable, nên khởi tạo test
+mode rồi sửa đồng thời `allow_master=True` + `expected_title="ARS_MASTER"`
+có thể bypass ranh giới ghi. Đã sửa, không đổi kiến trúc, không ghi Sheets
+thật, không đụng Master:
+
+- Identity/grant khóa tại constructor vào frozen dataclass
+  `_WriteIdentity(allow_master, expected_title)` (`app/google_sheets.py`);
+  `allow_master` phải là bool thật.
+- `_guard_write()` chỉ xác minh với identity đã khóa (`identity.validate()`
+  + title thật khớp `identity.expected_title`), không dùng thuộc tính
+  public làm nguồn quyết định quyền. Mọi đường ghi (`append_logs`,
+  `upsert_snapshot`) qua guard này; `ensure_test_spreadsheet()` vẫn chỉ
+  nhận title test v2 canonical và adapter của nó khóa identity test.
+- `allow_master`/`expected_title` public là property read-only phản ánh
+  identity đã khóa; setter raise `AttributeError` (kể cả qua
+  `object.__setattr__`). Plant entry vào instance `__dict__` dưới hai tên
+  đó cũng không shadow được property/identity. `config` là property trả
+  bản copy suy từ identity đã khóa, sửa config không đổi grant.
+- Regression test mới: `test_write_boundary_single_attr_mutation_blocked`
+  (2 case, sửa từng thuộc tính qua `setattr` và `object.__setattr__`) và
+  `test_write_boundary_simultaneous_mutation_cannot_bypass_to_master`
+  (sửa đồng thời cả hai + plant `__dict__`, guard từ chối, 0 transport
+  write); `test_write_boundary_mutated_expected_title_guard_refuses_no_write`
+  cập nhật theo hành vi read-only.
+
+Kết quả: `.venv/bin/python -m pytest -q` → **167 passed, 1 skipped**
+(skip = contract Sheets thật, chờ duyệt). Chi tiết: `TEST_OUTPUT_P20.txt`.
+
+Gate A vẫn **chưa mở**: chưa ghi Google Sheets thật, chưa tạo test
+spreadsheet v2, chưa chạm Master. Chờ Nong duyệt lại đợt này.

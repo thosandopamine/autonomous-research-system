@@ -212,3 +212,21 @@ không đổi kiến trúc, không ghi Sheets thật, không đụng Master:
 Test: 164 passed, 1 skipped (contract Sheets thật chờ duyệt), thêm 10
 case write-boundary/duplicate-seq. Gate A vẫn đóng, chờ Nong duyệt lại;
 Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
+
+## P0 re-review — mutable write identity bypass (đợt mới nhất)
+
+Nong FAIL tiếp vì `_guard_write()` đọc `self.allow_master`/
+`self.expected_title` public mutable: sửa đồng thời cả hai sau khởi tạo
+test mode có thể giả grant Master. Đã sửa:
+
+- Frozen `_WriteIdentity` khóa identity/grant tại constructor;
+  `_guard_write()` chỉ quyết định theo identity đã khóa, mọi đường ghi
+  qua guard; `ensure_test_spreadsheet()` giữ nguyên khóa title test v2.
+- `allow_master`/`expected_title` là property read-only (setter raise
+  `AttributeError`, kể cả `object.__setattr__`); plant `__dict__` không
+  shadow được; `config` suy từ identity đã khóa.
+- Regression: sửa từng thuộc tính và sửa đồng thời cả hai đều bị chặn,
+  guard từ chối ghi spreadsheet title Master, 0 transport write.
+
+Test: 167 passed, 1 skipped (contract Sheets thật chờ duyệt). Gate A vẫn
+đóng, chờ Nong duyệt lại; Gate B/Master vẫn cần Káo duyệt riêng, tường minh.
