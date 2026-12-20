@@ -800,9 +800,32 @@ class ResearchSystem:
         if data_status not in valid_combinations.get(fetch_status, set()):
             raise ValueError(
                 "trend evidence integrity error: fetch/data status contradiction")
+        # Current writers store the data_status in the row status column.
+        # The only legacy values produced by earlier writers were "ok"
+        # (normalized to OK here) and INSUFFICIENT_DATA.  The latter was
+        # used both for a failed fetch and for a successful fetch with no
+        # matching trends, so it may only pair with those two empty-data
+        # outcomes.  Anything else is unknown/corrupt, not a new status.
         row_status = str(row.get("status") or "").upper()
+        if row_status not in {
+                "OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE",
+                "INSUFFICIENT_DATA"}:
+            raise ValueError(
+                "trend evidence integrity error: row status invalid")
+        if fetch_status == "ERROR" and (
+                data_status != "SOURCE_UNAVAILABLE" or row.get("trends")):
+            raise ValueError(
+                "trend evidence integrity error: ERROR fetch with trends")
+        if "SOURCE_UNAVAILABLE" in {row_status, data_status} \
+                and row.get("trends"):
+            raise ValueError(
+                "trend evidence integrity error: SOURCE_UNAVAILABLE with trends")
         if row_status in {"OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"} \
                 and row_status != data_status:
+            raise ValueError(
+                "trend evidence integrity error: row status contradiction")
+        if row_status == "INSUFFICIENT_DATA" and data_status not in {
+                "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"}:
             raise ValueError(
                 "trend evidence integrity error: row status contradiction")
         if data_status == "OK" and not row.get("trends"):

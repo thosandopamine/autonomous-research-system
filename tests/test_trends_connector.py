@@ -308,7 +308,7 @@ def test_evidence_integrity_rejects_wrong_url_or_hash_and_keeps_stale(tmp_path):
 
     def insert_bad(evidence_id, source_url, content_hash, normalized_hash,
                    prov_overrides=None, row_status="OK",
-                   prov_content_hash=None):
+                   prov_content_hash=None, trends=None):
         provenance = {"source_id": "google_trends_rss",
                       "canonical_source_id": "google_trends_rss",
                       "source_url": source_url,
@@ -322,7 +322,9 @@ def test_evidence_integrity_rejects_wrong_url_or_hash_and_keeps_stale(tmp_path):
         conn.execute(
             "INSERT INTO trend_evidence VALUES (?,?,?,?,?,?,?,?)",
             (evidence_id, "google_trends_rss", source_url, content_hash,
-             T0, row_status, json.dumps([{"keyword": "Tết cổ truyền"}]),
+             T0, row_status,
+             json.dumps([{"keyword": "Tết cổ truyền"}]
+                        if trends is None else trends),
              json.dumps(provenance)))
         conn.commit(); conn.close()
 
@@ -364,10 +366,39 @@ def test_evidence_integrity_rejects_wrong_url_or_hash_and_keeps_stale(tmp_path):
         system.validate_trend_evidence_reference(
             "tev_status_contradiction", "Tết cổ truyền")
     insert_bad("tev_row_contradiction", flow.TRENDS_RSS_URL, "5" * 64, "b" * 64,
-               row_status="SOURCE_UNAVAILABLE")
+               row_status="SOURCE_UNAVAILABLE", trends=[])
     with pytest.raises(ValueError, match="row status contradiction"):
         system.validate_trend_evidence_reference(
             "tev_row_contradiction", "Tết cổ truyền")
+    # Unknown row statuses are corrupt evidence, even when provenance and
+    # trends otherwise look like a successful fetch.
+    insert_bad("tev_unknown_row_status", flow.TRENDS_RSS_URL, "7" * 64,
+               "b" * 64, row_status="PARTIAL")
+    with pytest.raises(ValueError, match="row status invalid"):
+        system.validate_trend_evidence_reference(
+            "tev_unknown_row_status", "Tết cổ truyền")
+    # SOURCE_UNAVAILABLE evidence must not carry selectable trends.
+    insert_bad("tev_unavailable_with_trends", flow.TRENDS_RSS_URL, "8" * 64,
+               "b" * 64, row_status="SOURCE_UNAVAILABLE")
+    with pytest.raises(ValueError, match="SOURCE_UNAVAILABLE with trends"):
+        system.validate_trend_evidence_reference(
+            "tev_unavailable_with_trends", "Tết cổ truyền")
+    # A failed fetch likewise cannot smuggle trends into evidence.
+    insert_bad("tev_error_with_trends", flow.TRENDS_RSS_URL, "9" * 64,
+               "b" * 64, row_status="SOURCE_UNAVAILABLE",
+               prov_overrides={"fetch_status": "ERROR",
+                               "data_status": "SOURCE_UNAVAILABLE"})
+    with pytest.raises(ValueError, match="ERROR fetch with trends"):
+        system.validate_trend_evidence_reference(
+            "tev_error_with_trends", "Tết cổ truyền")
+    # Valid empty success remains structurally valid (it simply has no
+    # keyword to reference), including when it is stale.
+    insert_bad("tev_no_matching", flow.TRENDS_RSS_URL, "d" * 64, "b" * 64,
+               row_status="NO_MATCHING_TRENDS", trends=[],
+               prov_overrides={"data_status": "NO_MATCHING_TRENDS"})
+    no_matching = system.get_trend_evidence("tev_no_matching")
+    assert system._validate_trend_evidence_integrity(
+        no_matching, now="2026-12-20T01:00:00+00:00") == "STALE"
     # A valid-format digest with no raw source stored is only checked
     # for format/DB consistency; it must not claim digest verification.
     insert_bad("tev_unverifiable_digest", flow.TRENDS_RSS_URL, "6" * 64, "b" * 64)
