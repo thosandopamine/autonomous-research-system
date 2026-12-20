@@ -282,14 +282,16 @@ def test_connection_center_modes_and_secret_ref(system, monkeypatch):
 
 
 def test_source_registry_tiktok_facebook_priority(system):
-    sources = ConnectionCenter(system.adapter.db_path).list_sources()
+    center = ConnectionCenter(system.adapter.db_path)
+    center.seed_sources()  # controlled init; list_sources is read-only
+    sources = center.list_sources()
     ids = [s["source_id"] for s in sources]
     assert ids[:2] == ["tiktok", "facebook"]
     assert {"google_trends", "youtube", "gdelt", "world_bank",
             "openalex"} <= set(ids)
     for s in sources:
         assert s["access_method"] and s["terms"] and s["retention"]
-        assert s["status"] in ("planned", "pending_access")
+        assert s["status"] in ("planned", "pending_access", "implemented", "compatibility_alias")
         assert s["provenance_label"] and s["metric_kind"]
 
 

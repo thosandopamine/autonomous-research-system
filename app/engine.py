@@ -9,7 +9,11 @@ all AI modules are permission-blocked from deciding or approving.
 """
 from __future__ import annotations
 
+import copy
 import json
+import re
+import sqlite3
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -184,6 +188,9 @@ class ResearchSystem:
         self.approvals = ApprovalService(self)
         self.data_dir = None
         self.links: EpisodeProductRepository = ProductIdsLinkRepository(self)
+        self._trend_refresh_state_lock = threading.Lock()
+        self._trend_refresh_event = None
+        self._trend_refresh_holder = None
 
     @classmethod
     def from_data_dir(cls, data_dir: str | Path) -> "ResearchSystem":
@@ -264,34 +271,47 @@ class ResearchSystem:
         return self._create_entity(EntityType.PRODUCT, title, {}, idea)
 
     # -- keyword-only intake: user gives a keyword/topic, system develops --
-    def start_from_keyword(self, keyword: str) -> dict:
-        """Single user input. Creates a Series from the keyword and runs the
-        Series workflow to waiting_approval. Nothing is auto-approved."""
+    def start_from_keyword(self, keyword: str, keyword_origin: str = "MANUAL",
+                           evidence_id: str | None = None) -> dict:
+        """Single user input. Trend origin is accepted only with a
+        server-validated trend_evidence reference; manual intake has
+        no evidence references. Nothing is auto-approved."""
         keyword = (keyword or "").strip()
         if not keyword:
             raise ValueError("keyword must not be empty")
-        series_id = self.create_series(
-            keyword, idea=f"Keyword intake: {keyword}")
-        # Káo flow: keep original + normalized keyword and mock Series
-        # proposals (fact/idea/cultural-claim separated) in the log;
-        # provenance stays internal, main tables show no source links.
+        origin = (keyword_origin or "MANUAL").strip().upper()
+        references = []
+        if evidence_id:
+            references = [self.validate_trend_evidence_reference(
+                evidence_id, keyword)]
+            origin = "GOOGLE_TRENDS_RSS"
+        elif origin == "GOOGLE_TRENDS_RSS":
+            raise ValueError("Google Trends origin requires a valid evidence_id")
+        elif origin != "MANUAL":
+            raise ValueError(f"unsupported keyword_origin {origin!r}")
+        series_id = self.create_series(keyword, idea=f"Keyword intake: {keyword}")
         log = ResearchLog(
             entity_type=EntityType.SERIES, entity_id=series_id,
             data_layer=DataLayer.ANALYSIS, record_type="keyword_proposals",
-            payload={"keyword_original": keyword,
+            payload={"keyword": keyword,
+                     "keyword_original": keyword,
                      "keyword_normalized": flow_mod.normalize_keyword(keyword),
+                     "keyword_origin": origin,
+                     "evidence_references": references,
                      "series_proposals": flow_mod.propose_series(keyword),
                      "character": flow_mod.propose_character(keyword),
                      "data_origin": "mock", "snapshot": {}},
             dedupe_key=f"keyword-proposals:{series_id}",
             module="flow", source="mock")
         self.store.commit_log_and_snapshot(log)
-        result = self.run_series(series_id)
-        result["keyword_original"] = keyword
-        result["keyword_normalized"] = flow_mod.normalize_keyword(keyword)
-        result["series_proposals"] = flow_mod.propose_series(keyword)
+        result = self.run_series(
+            series_id, keyword=keyword, keyword_origin=origin,
+            evidence_references=references)
+        result.update(keyword=keyword, keyword_original=keyword,
+                      keyword_normalized=flow_mod.normalize_keyword(keyword),
+                      keyword_origin=origin, evidence_references=references,
+                      series_proposals=flow_mod.propose_series(keyword))
         return result
-
     @staticmethod
     def _log_payload(row: dict) -> dict:
         payload = row.get("payload")
@@ -442,41 +462,417 @@ class ResearchSystem:
                          for p in product_ids],
         }
 
+    def _trend_connection(self):
+        conn = sqlite3.connect(self.adapter.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @staticmethod
+    def _decode_evidence_row(row: dict) -> dict:
+        try:
+            provenance = json.loads(row.get("provenance_json") or "{}")
+            row["provenance_valid"] = isinstance(provenance, dict)
+        except (TypeError, ValueError):
+            provenance = {}
+            row["provenance_valid"] = False
+        try:
+            trends = json.loads(row.get("trends_json") or "[]")
+            row["trends_valid"] = isinstance(trends, list)
+        except (TypeError, ValueError):
+            trends = []
+            row["trends_valid"] = False
+        row["provenance"] = provenance if isinstance(provenance, dict) else {}
+        row["trends"] = trends if isinstance(trends, list) else []
+        row["fetch_status"], row["data_status"] = ResearchSystem._evidence_statuses(
+            row, row["provenance"])
+        return row
+
+    @staticmethod
+    def _evidence_statuses(row: dict, provenance: dict) -> tuple[str, str]:
+        fetch_status = str(provenance.get("fetch_status") or "").upper()
+        data_status = str(provenance.get("data_status") or "").upper()
+        legacy = str(row.get("status") or "")
+        trends = row.get("trends")
+        if not isinstance(trends, list):
+            try:
+                trends = json.loads(row.get("trends_json") or "[]")
+            except (TypeError, ValueError):
+                trends = []
+        if fetch_status not in ("OK", "ERROR"):
+            fetch_status = "ERROR" if legacy == "INSUFFICIENT_DATA" and not trends and provenance.get("error_type") else "OK"
+        if data_status not in ("OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE", "NO_DATA"):
+            if fetch_status == "ERROR":
+                data_status = "SOURCE_UNAVAILABLE"
+            elif trends:
+                data_status = "OK"
+            else:
+                data_status = "NO_MATCHING_TRENDS"
+        return fetch_status, data_status
+
+    @staticmethod
+    def _refresh_attempt(row: dict | None) -> dict:
+        if row is None:
+            return {"status": "NOT_FETCHED", "attempted_at": "",
+                    "evidence_id": None, "error_category": ""}
+        return {
+            "status": row["fetch_status"],
+            "attempted_at": row["fetched_at"],
+            "evidence_id": row["evidence_id"],
+            "error_category": row["provenance"].get("error_category", ""),
+        }
+
+    def _trend_evidence_rows(self) -> list[dict]:
+        conn = self._trend_connection()
+        try:
+            rows = [dict(r) for r in conn.execute(
+                """SELECT * FROM trend_evidence
+                   WHERE source_id IN (?,?)
+                   ORDER BY fetched_at DESC, evidence_id DESC""",
+                flow_mod.TRENDS_SOURCE_IDS)]
+        finally:
+            conn.close()
+        return [self._decode_evidence_row(row) for row in rows]
+
+    def get_cached_trends(self, now=None) -> dict:
+        """Read persistent trend_evidence cache only; never fetch.
+
+        ``evidence_id``/``cached_evidence_id``/``selectable_evidence_id``
+        always identify the latest successful evidence (if any).  A later
+        failed refresh is exposed separately as ``refresh_attempt`` and
+        never replaces the selectable successful evidence.
+        """
+        rows = self._trend_evidence_rows()
+        latest_attempt = rows[0] if rows else None
+        latest_success = next((r for r in rows if r["fetch_status"] == "OK"), None)
+        attempt = self._refresh_attempt(latest_attempt)
+        base = {
+            "source_id": flow_mod.TRENDS_SOURCE_ID,
+            "implementation_status": "IMPLEMENTED",
+            "access_status": "PUBLIC_NO_LOGIN",
+            "cache_hit": latest_success is not None,
+            "fetch_performed": False,
+            "ttl_seconds": flow_mod.TRENDS_TTL_SECONDS,
+            "refresh_attempt": attempt,
+            "refresh_attempt_evidence_id": attempt["evidence_id"],
+            "refresh_attempt_status": attempt["status"],
+            "refresh_attempt_at": attempt["attempted_at"],
+            "last_attempt_at": attempt["attempted_at"],
+        }
+        if latest_success is None:
+            unavailable = bool(latest_attempt and latest_attempt["fetch_status"] == "ERROR")
+            return {**base, "status": "SOURCE_UNAVAILABLE" if unavailable else "NO_DATA",
+                    "trends": [], "evidence_id": None,
+                    "cached_evidence_id": None,
+                    "selectable_evidence_id": None,
+                    "cached_fetched_at": "",
+                    "fetch_status": "ERROR" if unavailable else "NOT_FETCHED",
+                    "data_status": "SOURCE_UNAVAILABLE" if unavailable else "NO_DATA",
+                    "runtime_status": "SOURCE_UNAVAILABLE" if unavailable else "NOT_TESTED",
+                    "freshness": "UNKNOWN",
+                    "fetched_at": "",
+                    "error_category": attempt["error_category"],
+                    "_provenance": latest_attempt["provenance"] if latest_attempt else {}}
+        freshness = flow_mod.trend_freshness(latest_success["fetched_at"], now=now)
+        later_error = bool(latest_attempt and latest_attempt["evidence_id"] != latest_success["evidence_id"]
+                           and latest_attempt["fetch_status"] == "ERROR"
+                           and latest_attempt["fetched_at"] >= latest_success["fetched_at"])
+        return {**base,
+                "status": "SOURCE_UNAVAILABLE" if later_error else latest_success["data_status"],
+                "trends": latest_success["trends"],
+                "evidence_id": latest_success["evidence_id"],
+                "cached_evidence_id": latest_success["evidence_id"],
+                "selectable_evidence_id": latest_success["evidence_id"],
+                "fetch_status": "ERROR" if later_error else "OK",
+                "data_status": "SOURCE_UNAVAILABLE" if later_error else latest_success["data_status"],
+                "cached_data_status": latest_success["data_status"],
+                "runtime_status": "SOURCE_UNAVAILABLE" if later_error else "OK",
+                "freshness": freshness,
+                "fetched_at": latest_success["fetched_at"],
+                "cached_fetched_at": latest_success["fetched_at"],
+                "error_category": attempt["error_category"] if later_error else "",
+                "_provenance": latest_success["provenance"]}
+
+    @staticmethod
+    def _is_sha256(value) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
     def record_trend_evidence(self, result: dict) -> str:
-        """Persist RSS provenance/evidence durably (internal only;
-        main tables never show source links)."""
-        import json as _json
-        import sqlite3 as _sqlite3
-        provenance = result.get("_provenance") or {}
+        """Append RSS evidence; replay at same source/hash/time is idempotent.
+
+        New writes are canonicalized through the shared source-ID map:
+        a caller-supplied legacy alias is stored as
+        ``google_trends_rss``.  Historical alias rows are not updated.
+        """
+        provenance = dict(result.get("_provenance") or {})
+        submitted_source_id = provenance.get("source_id") or flow_mod.TRENDS_SOURCE_ID
+        source_id = flow_mod.canonical_trends_source_id(submitted_source_id)
+        if source_id is None:
+            raise ValueError("trend evidence source is not Google Trends RSS")
+        if provenance.get("source_url") != flow_mod.TRENDS_RSS_URL:
+            raise ValueError("trend evidence source_url does not match configured RSS URL")
+        if not self._is_sha256(provenance.get("content_hash")):
+            raise ValueError("trend evidence content_hash is not SHA-256")
+        if not self._is_sha256(provenance.get("normalized_hash")):
+            raise ValueError("trend evidence normalized_hash is not SHA-256")
+        provenance.update(
+            source_id=source_id,
+            canonical_source_id=flow_mod.TRENDS_SOURCE_ID,
+            source_alias=flow_mod.TRENDS_SOURCE_ALIAS,
+            submitted_source_id=submitted_source_id,
+        )
+        provenance.setdefault("fetch_status", result.get("fetch_status", "ERROR"))
+        provenance.setdefault("data_status", result.get("data_status", "SOURCE_UNAVAILABLE"))
         evidence_id = new_id("tev")
-        conn = _sqlite3.connect(self.adapter.db_path)
+        fetched_at = result.get("fetched_at") or now_iso()
+        conn = self._trend_connection()
         try:
             conn.execute(
                 """INSERT OR IGNORE INTO trend_evidence (evidence_id,
                    source_id, source_url, content_hash, fetched_at, status,
                    trends_json, provenance_json) VALUES (?,?,?,?,?,?,?,?)""",
-                (evidence_id, provenance.get("source_id", "google_trends_rss"),
-                 provenance.get("source_url", ""),
-                 provenance.get("content_hash", ""),
-                 result.get("fetched_at", now_iso()),
-                 result.get("status", ""),
-                 _json.dumps(result.get("trends", []), ensure_ascii=False),
-                 _json.dumps(provenance, ensure_ascii=False)))
+                (evidence_id, source_id, provenance["source_url"],
+                 provenance["content_hash"], fetched_at,
+                 result.get("data_status") or result.get("status", ""),
+                 json.dumps(result.get("trends", []), ensure_ascii=False),
+                 json.dumps(provenance, ensure_ascii=False)))
             conn.commit()
             row = conn.execute(
-                "SELECT evidence_id FROM trend_evidence WHERE source_id=? "
-                "AND content_hash=? AND fetched_at=?",
-                (provenance.get("source_id", "google_trends_rss"),
-                 provenance.get("content_hash", ""),
-                 result.get("fetched_at", ""))).fetchone()
+                """SELECT evidence_id FROM trend_evidence
+                   WHERE source_id=? AND content_hash=? AND fetched_at=?""",
+                (source_id, provenance["content_hash"], fetched_at)).fetchone()
             return row[0] if row else evidence_id
         finally:
             conn.close()
 
-    def fetch_and_record_trends(self, opener=None) -> dict:
-        result = flow_mod.fetch_trends(opener=opener)
-        result["evidence_id"] = self.record_trend_evidence(result)
-        return result
+    def refresh_trends(self, opener=None, fetched_at=None) -> dict:
+        """Explicit active fetch with single-flight semantics.
+
+        Accepted limitations: an explicit manual refresh may bypass the
+        TTL (TTL labels cache freshness), and single-flight coordination
+        is per ResearchSystem instance/process only.
+        """
+        with self._trend_refresh_state_lock:
+            event = self._trend_refresh_event
+            holder = self._trend_refresh_holder
+            leader = event is None
+            if leader:
+                event = threading.Event()
+                holder = {"result": None, "error": None}
+                self._trend_refresh_event = event
+                self._trend_refresh_holder = holder
+        if not leader:
+            event.wait()
+            if holder["error"] is not None:
+                raise holder["error"]
+            return copy.deepcopy(holder["result"])
+        try:
+            fetched = flow_mod.fetch_trends(opener=opener, fetched_at=fetched_at)
+            attempt_evidence_id = self.record_trend_evidence(fetched)
+            attempt = {
+                "status": fetched["fetch_status"],
+                "attempted_at": fetched["fetched_at"],
+                "evidence_id": attempt_evidence_id,
+                "error_category": fetched.get("error_category", ""),
+            }
+            fetched.update(
+                fetch_performed=True,
+                cache_hit=False,
+                refresh_attempt=attempt,
+                refresh_attempt_evidence_id=attempt_evidence_id,
+                refresh_attempt_status=attempt["status"],
+                refresh_attempt_at=attempt["attempted_at"],
+                last_attempt_at=attempt["attempted_at"],
+            )
+            if fetched["fetch_status"] == "ERROR":
+                cached = self.get_cached_trends()
+                # The failed attempt remains recorded as ERROR evidence,
+                # but selectable trends/evidence stay with the prior
+                # successful record (or None when there is none).
+                fetched.update(
+                    trends=cached["trends"],
+                    evidence_id=cached.get("cached_evidence_id"),
+                    cached_evidence_id=cached.get("cached_evidence_id"),
+                    selectable_evidence_id=cached.get("selectable_evidence_id"),
+                    cached_fetched_at=cached.get("cached_fetched_at", ""),
+                    cached_data_status=cached.get("cached_data_status", ""),
+                    freshness=cached["freshness"],
+                )
+            else:
+                fetched.update(
+                    evidence_id=attempt_evidence_id,
+                    cached_evidence_id=attempt_evidence_id,
+                    selectable_evidence_id=attempt_evidence_id,
+                    cached_fetched_at=fetched["fetched_at"],
+                    cached_data_status=fetched["data_status"],
+                )
+            result = fetched
+            holder["result"] = copy.deepcopy(result)
+            return result
+        except Exception as exc:
+            holder["error"] = exc
+            raise
+        finally:
+            with self._trend_refresh_state_lock:
+                if self._trend_refresh_event is event:
+                    self._trend_refresh_event = None
+                    self._trend_refresh_holder = None
+            event.set()
+
+    def fetch_and_record_trends(self, opener=None, fetched_at=None) -> dict:
+        """Compatibility name for an explicit active fetch."""
+        return self.refresh_trends(opener=opener, fetched_at=fetched_at)
+
+    def get_trend_evidence(self, evidence_id: str) -> dict | None:
+        conn = self._trend_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM trend_evidence WHERE evidence_id=?",
+                (evidence_id,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return self._decode_evidence_row(dict(row))
+
+    def _validate_trend_evidence_integrity(self, row: dict, now=None) -> str:
+        """Validate structural/DB field consistency only; return freshness.
+
+        This checks stored fields against each other.  It does not
+        recompute any digest from raw source data (no raw snapshot is
+        stored) and does not verify content or market claims.
+        Provenance is read from the DB row; no client-supplied
+        provenance is accepted here.
+        """
+        prov = row.get("provenance") or {}
+        if row.get("source_id") not in flow_mod.TRENDS_SOURCE_IDS:
+            raise ValueError("trend evidence integrity error: unknown source")
+        if not row.get("provenance_valid") or not row.get("trends_valid"):
+            raise ValueError("trend evidence integrity error: invalid stored JSON")
+        if row.get("source_url") != flow_mod.TRENDS_RSS_URL:
+            raise ValueError("trend evidence integrity error: source_url mismatch")
+        if prov.get("source_url") not in (None, flow_mod.TRENDS_RSS_URL):
+            raise ValueError("trend evidence integrity error: provenance source_url mismatch")
+        if prov.get("source_id") not in (None, *flow_mod.TRENDS_SOURCE_IDS):
+            raise ValueError("trend evidence integrity error: provenance source mismatch")
+        if prov.get("canonical_source_id") not in (None, flow_mod.TRENDS_SOURCE_ID):
+            raise ValueError("trend evidence integrity error: canonical source mismatch")
+        if not self._is_sha256(row.get("content_hash")):
+            raise ValueError("trend evidence integrity error: content_hash format")
+        if prov.get("content_hash") not in (None, row["content_hash"]):
+            raise ValueError("trend evidence integrity error: content_hash mismatch")
+        if not self._is_sha256(prov.get("normalized_hash")):
+            raise ValueError("trend evidence integrity error: normalized_hash format")
+        row_fetched_at = flow_mod.parse_iso_datetime(row.get("fetched_at"))
+        if row_fetched_at is None:
+            raise ValueError("trend evidence integrity error: fetched_at format")
+        if prov.get("fetched_at") is not None:
+            prov_fetched_at = flow_mod.parse_iso_datetime(prov.get("fetched_at"))
+            if prov_fetched_at is None or prov_fetched_at != row_fetched_at:
+                raise ValueError(
+                    "trend evidence integrity error: provenance fetched_at mismatch")
+        # Provenance statuses, when recorded, must be valid values and
+        # must not contradict the row (derived statuses / status column)
+        # or each other.
+        valid_combinations = {
+            "OK": {"OK", "NO_MATCHING_TRENDS"},
+            "ERROR": {"SOURCE_UNAVAILABLE"},
+        }
+        prov_fetch = prov.get("fetch_status")
+        prov_data = prov.get("data_status")
+        if prov_fetch is not None:
+            prov_fetch = str(prov_fetch).upper()
+            if prov_fetch not in valid_combinations:
+                raise ValueError(
+                    "trend evidence integrity error: provenance fetch_status invalid")
+            if prov_fetch != row.get("fetch_status"):
+                raise ValueError(
+                    "trend evidence integrity error: provenance fetch_status mismatch")
+        if prov_data is not None:
+            prov_data = str(prov_data).upper()
+            if prov_data not in {"OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"}:
+                raise ValueError(
+                    "trend evidence integrity error: provenance data_status invalid")
+            if prov_data != row.get("data_status"):
+                raise ValueError(
+                    "trend evidence integrity error: provenance data_status mismatch")
+        fetch_status = prov_fetch or row.get("fetch_status")
+        data_status = prov_data or row.get("data_status")
+        if data_status not in valid_combinations.get(fetch_status, set()):
+            raise ValueError(
+                "trend evidence integrity error: fetch/data status contradiction")
+        # Current writers store the data_status in the row status column.
+        # The only legacy values produced by earlier writers were "ok"
+        # (normalized to OK here) and INSUFFICIENT_DATA.  The latter was
+        # used both for a failed fetch and for a successful fetch with no
+        # matching trends, so it may only pair with those two empty-data
+        # outcomes.  Anything else is unknown/corrupt, not a new status.
+        row_status = str(row.get("status") or "").upper()
+        if row_status not in {
+                "OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE",
+                "INSUFFICIENT_DATA"}:
+            raise ValueError(
+                "trend evidence integrity error: row status invalid")
+        if fetch_status == "ERROR" and (
+                data_status != "SOURCE_UNAVAILABLE" or row.get("trends")):
+            raise ValueError(
+                "trend evidence integrity error: ERROR fetch with trends")
+        if "SOURCE_UNAVAILABLE" in {row_status, data_status} \
+                and row.get("trends"):
+            raise ValueError(
+                "trend evidence integrity error: SOURCE_UNAVAILABLE with trends")
+        if row_status in {"OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"} \
+                and row_status != data_status:
+            raise ValueError(
+                "trend evidence integrity error: row status contradiction")
+        if row_status == "INSUFFICIENT_DATA" and data_status not in {
+                "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"}:
+            raise ValueError(
+                "trend evidence integrity error: row status contradiction")
+        if data_status == "OK" and not row.get("trends"):
+            raise ValueError(
+                "trend evidence integrity error: data_status OK without trends")
+        if data_status == "NO_MATCHING_TRENDS" and row.get("trends"):
+            raise ValueError(
+                "trend evidence integrity error: NO_MATCHING_TRENDS with trends")
+        return flow_mod.trend_freshness(row["fetched_at"], now=now)
+
+    def validate_trend_evidence_reference(self, evidence_id: str, keyword: str, now=None) -> dict:
+        row = self.get_trend_evidence(evidence_id)
+        if row is None:
+            raise ValueError("invalid Google Trends evidence reference")
+        freshness = self._validate_trend_evidence_integrity(row, now=now)
+        if row["fetch_status"] != "OK":
+            raise ValueError("Google Trends evidence is not a successful fetch")
+        wanted = flow_mod.normalize_keyword(keyword)
+        if not any(flow_mod.normalize_keyword(t.get("keyword", "")) == wanted
+                   for t in row["trends"] if isinstance(t, dict)):
+            raise ValueError("keyword is not present in Google Trends evidence")
+        prov = row["provenance"]
+        return {
+            "evidence_id": row["evidence_id"],
+            "source_id": row["source_id"],
+            "canonical_source_id": flow_mod.TRENDS_SOURCE_ID,
+            "source_url": row["source_url"],
+            "fetched_at": row["fetched_at"],
+            "content_hash": row["content_hash"],
+            "normalized_hash": prov["normalized_hash"],
+            # VERIFIED means only structural/DB field consistency of
+            # this stored record.  No digest is recomputed from raw
+            # source data (none is stored), and neither content nor
+            # market claims are verified; it is not approval.
+            "reference_status": "VERIFIED",
+            "evidence_integrity_status": "VERIFIED",
+            "verification_scope": (
+                "STRUCTURAL_DB_FIELD_CONSISTENCY_ONLY_"
+                "NO_RAW_DIGEST_RECOMPUTATION_"
+                "NO_CONTENT_OR_MARKET_VERIFICATION"),
+            "digest_recomputed_from_raw_source": False,
+            "content_verified": False,
+            "market_verified": False,
+            "fetch_status": row["fetch_status"],
+            "data_status": row["data_status"],
+            "freshness": freshness,
+        }
 
     def build_content(self, series_id: str, episode_id: str,
                       product_id: str | None = None) -> dict:
@@ -523,7 +919,8 @@ class ResearchSystem:
     # -- workflows: Goal -> Mu assigns -> Claude researches -> Mu validates,
     #    normalizes, evaluates, distributes -> waiting for user approval -----
     def run_workflow(self, entity_type: EntityType, entity_id: str,
-                     force_fail_module: str | None = None) -> dict:
+                     force_fail_module: str | None = None, keyword="",
+                     keyword_origin="MANUAL", evidence_references=None) -> dict:
         snap = self.store.get_snapshot(entity_type, entity_id)
         if not snap:
             raise KeyError(f"{entity_type.value} {entity_id} not found")
@@ -539,7 +936,9 @@ class ResearchSystem:
             with self.ops.writer_lock():
                 accepted, evidence_ids, parent = self._research_rounds(
                     run_id, workflow, entity_type, entity_id, title,
-                    snap.get("last_applied_log_id", ""), force_fail_module)
+                    snap.get("last_applied_log_id", ""), force_fail_module,
+                    keyword=keyword, keyword_origin=keyword_origin,
+                    evidence_references=evidence_references)
                 if accepted is None:
                     self.ops.update_run(run_id, "paused",
                                         "insufficient evidence after bounded rounds")
@@ -568,11 +967,15 @@ class ResearchSystem:
         return self.store.get_snapshot(entity_type, entity_id)
 
     def _research_rounds(self, run_id, workflow, entity_type, entity_id, title,
-                         parent_log_id, force_fail_module):
+                         parent_log_id, force_fail_module, keyword="",
+                         keyword_origin="MANUAL", evidence_references=None):
         """Mu assigns ResearchTask -> Claude executes -> Mu validates.
         Insufficient evidence triggers a bounded supplemental task."""
         spec = MODULES["claude_research"]
-        task = self.mu.create_task(workflow, entity_type.value, entity_id, title)
+        task = self.mu.create_task(
+            workflow, entity_type.value, entity_id, title, keyword=keyword,
+            keyword_origin=keyword_origin,
+            evidence_references=evidence_references)
         evidence_ids = []
         while True:
             execution_id = self.ops.create_execution(

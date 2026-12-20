@@ -24,6 +24,16 @@ class BackupError(Exception):
     pass
 
 
+# Counts recorded by current manifests.  ``counts_version`` distinguishes
+# a current manifest (every expected count must be present) from an older
+# manifest that simply did not record newer tables.  A missing recorded
+# count is unknown/NOT_RECORDED, never silently interpreted as zero.
+COUNT_TABLES = ("series", "episodes", "products", "research_log",
+                "decision_log", "quarantine", "trend_evidence",
+                "source_registry")
+COUNTS_VERSION = 2
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -117,12 +127,20 @@ class BackupService:
         finally:
             src.close()
         integrity = self._integrity(tmp)
+        counts = self._counts(tmp)
+        missing_tables = [t for t, count in counts.items() if count is None]
+        if missing_tables:
+            tmp.unlink(missing_ok=True)
+            raise BackupError(
+                f"backup missing expected tables: {missing_tables}")
         manifest = {
             "snapshot_id": snapshot_id, "schema_version": SCHEMA_VERSION,
             "schema_checksum": SCHEMA_CHECKSUM, "app_version": APP_VERSION,
             "created_at": now_iso(), "size_bytes": tmp.stat().st_size,
             "sha256": _sha256(tmp), "integrity": integrity,
-            "counts": self._counts(tmp),
+            "counts_version": COUNTS_VERSION,
+            "count_tables": list(COUNT_TABLES),
+            "counts": counts,
         }
         os.replace(tmp, final)  # atomic rename
         manifest_path = final.with_suffix(".manifest.json")
@@ -163,13 +181,88 @@ class BackupService:
 
     @staticmethod
     def _counts(path: Path) -> dict:
+        """Actual counts; a missing expected table is None, not zero."""
         conn = sqlite3.connect(path)
         try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
             return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                    for t in ("series", "episodes", "products", "research_log",
-                              "decision_log", "quarantine")}
+                    if t in tables else None
+                    for t in COUNT_TABLES}
         finally:
             conn.close()
+
+    @classmethod
+    def _verify_counts(cls, path: Path, manifest: dict) -> dict:
+        """Compare actual tables/counts with a manifest.
+
+        Current manifests (``counts_version`` present) must record every
+        expected table/count.  Older manifests may omit newer counts:
+        those are reported NOT_RECORDED/NOT_CHECKED and are not claimed
+        to match, while every recorded count must match exactly.  An
+        actually missing expected table is always an error under the
+        current schema.
+        """
+        actual = cls._counts(path)
+        missing_tables = [t for t, count in actual.items() if count is None]
+        if missing_tables:
+            raise BackupError(
+                f"backup missing expected tables: {missing_tables}")
+        # verify() returns actual counts in "counts" plus the originally
+        # recorded values in "manifest_counts"; restore must compare
+        # against the recorded values so old omitted counts stay unknown.
+        recorded = manifest.get("manifest_counts", manifest.get("counts"))
+        if recorded is None:
+            recorded = {}
+        if not isinstance(recorded, dict):
+            raise BackupError("backup manifest counts must be an object")
+        unknown = sorted(set(recorded) - set(COUNT_TABLES))
+        if unknown:
+            raise BackupError(f"backup manifest has unknown count tables: {unknown}")
+        for table, value in recorded.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise BackupError(f"backup manifest count for {table} is invalid")
+        if "counts_version" in manifest:
+            if manifest.get("counts_version") != COUNTS_VERSION:
+                raise BackupError("unsupported backup counts_version")
+            if manifest.get("count_tables") != list(COUNT_TABLES):
+                raise BackupError("backup manifest count_tables do not match expected tables")
+            missing_counts = [t for t in COUNT_TABLES if t not in recorded]
+            if missing_counts:
+                raise BackupError(
+                    f"backup manifest missing expected counts: {missing_counts}")
+        verification = {}
+        unchecked = []
+        for table in COUNT_TABLES:
+            if table not in recorded:
+                verification[table] = "NOT_RECORDED"
+                unchecked.append(table)
+            elif recorded[table] != actual[table]:
+                raise BackupError("backup counts do not match manifest")
+            else:
+                verification[table] = "MATCH"
+        return {
+            "counts": actual,
+            "manifest_counts": dict(recorded),
+            "count_verification": verification,
+            "unchecked_counts": unchecked,
+            "count_verification_status": (
+                "NOT_CHECKED" if unchecked else "VERIFIED"),
+            "counts_match": not unchecked,
+        }
+
+    @classmethod
+    def _verify_database_file(cls, path: Path, manifest: dict) -> dict:
+        if cls._integrity(path) != "ok":
+            raise BackupError("database integrity_check failed")
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA foreign_keys=ON")
+            if conn.execute("PRAGMA foreign_key_check").fetchall():
+                raise BackupError("database foreign key violations")
+        finally:
+            conn.close()
+        return cls._verify_counts(path, manifest)
 
     def verify(self, backup_path: str | Path) -> dict:
         backup_path = Path(backup_path)
@@ -207,10 +300,8 @@ class BackupService:
                     raise BackupError(f"backup missing parent log {parent}")
         finally:
             conn.close()
-        counts = self._counts(backup_path)
-        if counts != manifest.get("counts"):
-            raise BackupError("backup counts do not match manifest")
-        return {**manifest, "counts": counts, "path": str(backup_path)}
+        count_result = self._verify_counts(backup_path, manifest)
+        return {**manifest, **count_result, "path": str(backup_path)}
 
     def restore(self, backup_path: str | Path, on_restored=None,
                 before_swap=None, health_check=None) -> dict:
@@ -232,9 +323,13 @@ class BackupService:
             system.recover()
             counts_after = self._counts(work)
             adapter.close()
-            if counts_after["research_log"] != manifest["counts"]["research_log"] \
-                    or counts_after["decision_log"] != manifest["counts"]["decision_log"]:
-                raise BackupError("projection rebuild changed log/decision counts")
+            recorded = manifest.get("manifest_counts") or {}
+            for table in ("research_log", "decision_log"):
+                if table in recorded and counts_after[table] != recorded[table]:
+                    raise BackupError(
+                        "projection rebuild changed log/decision counts")
+            # Verify actual tables/integrity/FK on the rebuilt copy too.
+            self._verify_database_file(work, manifest)
         except Exception:
             work.unlink(missing_ok=True)
             raise
@@ -256,8 +351,11 @@ class BackupService:
         for suffix in ("-wal", "-shm"):
             Path(str(self.db_path) + suffix).unlink(missing_ok=True)
             Path(str(work) + suffix).unlink(missing_ok=True)
+        post_restore = None
         try:
             os.replace(work, self.db_path)
+            # Verify the actual restored file, not only the backup copy.
+            post_restore = self._verify_database_file(self.db_path, manifest)
             if on_restored is not None:
                 on_restored()  # reload live services on the restored DB
             if health_check is not None:
@@ -285,5 +383,7 @@ class BackupService:
                     f"({rollback_exc}); rollback file: {rollback}") from exc
             raise BackupError(
                 f"restore failed and was rolled back: {exc}") from exc
-        return {**manifest, "restored_to": str(self.db_path),
+        return {**manifest, **(post_restore or {}),
+                "post_restore_verification": post_restore,
+                "restored_to": str(self.db_path),
                 "rollback_path": str(rollback)}

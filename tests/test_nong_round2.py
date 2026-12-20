@@ -371,8 +371,9 @@ def test_github_preintegrated_public_read_and_write_gate(system, monkeypatch):
 
 
 def test_aggregator_sources_provenance_and_pending(system):
-    sources = {s["source_id"]: s
-               for s in ConnectionCenter(system.adapter.db_path).list_sources()}
+    center = ConnectionCenter(system.adapter.db_path)
+    center.seed_sources()  # controlled init; list_sources is read-only
+    sources = {s["source_id"]: s for s in center.list_sources()}
     for source_id in ("tiktok_creative_center", "tiktok_shop_affiliate",
                       "meta_ad_library", "accesstrade", "ecomobi"):
         assert sources[source_id]["status"] == "planned", source_id

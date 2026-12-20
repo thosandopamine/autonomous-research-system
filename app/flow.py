@@ -9,14 +9,31 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import socket
 import unicodedata
+import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 
 from .models import canonical_hash, new_id, now_iso
 
 INSUFFICIENT = "INSUFFICIENT_DATA"
 TRENDS_RSS_URL = "https://trends.google.com/trending/rss?geo=VN"
+TRENDS_SOURCE_ID = "google_trends_rss"
+TRENDS_SOURCE_ALIAS = "google_trends"
+TRENDS_SOURCE_IDS = (TRENDS_SOURCE_ID, TRENDS_SOURCE_ALIAS)
+# Shared write canonicalization: the legacy family/alias ID is readable
+# in historical evidence, but every new evidence write uses canonical.
+TRENDS_SOURCE_ID_MAP = {
+    TRENDS_SOURCE_ID: TRENDS_SOURCE_ID,
+    TRENDS_SOURCE_ALIAS: TRENDS_SOURCE_ID,
+}
+
+
+def canonical_trends_source_id(source_id: str | None) -> str | None:
+    return TRENDS_SOURCE_ID_MAP.get(source_id or "")
+TRENDS_TTL_SECONDS = 30 * 60
 WIN_SCORE_VERSION = "win-score-v1"
 WIN_WEIGHTS = {"commercial_performance": 30, "rating_reviews": 20,
                "episode_fit": 25, "commission_potential": 15,
@@ -118,6 +135,38 @@ def classify_trend(keyword: str) -> dict:
             "commercial_relevance": relevance}
 
 
+
+def parse_iso_datetime(value) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def trend_freshness(fetched_at, now=None) -> str:
+    fetched = parse_iso_datetime(fetched_at)
+    if fetched is None:
+        return "UNKNOWN"
+    current = parse_iso_datetime(now) if now is not None else datetime.now(timezone.utc)
+    if current is None:
+        return "UNKNOWN"
+    age = (current - fetched).total_seconds()
+    return "FRESH" if 0 <= age <= TRENDS_TTL_SECONDS else "STALE"
+
+
+def _fetch_error_category(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return "http"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, ET.ParseError):
+        return "xml"
+    if isinstance(exc, urllib.error.URLError):
+        return "timeout" if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)) else "network"
+    return "network"
+
+
 def parse_trends_rss(xml_text: str) -> list[dict]:
     root = ET.fromstring(xml_text)
     ns = {"ht": "https://trends.google.com/trending/rss"}
@@ -149,20 +198,15 @@ def parse_trends_rss(xml_text: str) -> list[dict]:
 MAX_TRENDS = 3
 
 
-def fetch_trends(opener=None, limit: int = 3) -> dict:
-    """Hard-capped at MAX_TRENDS=3 filtered trends regardless of the
-    requested limit; fewer is fine, never padded. Provenance
-    (URL/hash/time) internal only, not for main tables.
+def fetch_trends(opener=None, limit: int = 3, fetched_at: str | None = None) -> dict:
+    """Fetch/filter Google Trends RSS, hard-capped at MAX_TRENDS.
 
-    Integrity: content_hash is SHA-256 of the ACTUAL RSS bytes;
-    normalized_hash covers the full normalized representation of
-    every raw source item (all fields), so any source change —
-    including items later filtered out — changes the hash. Fetch
-    failures report fetch_status=error with the exact error type and
-    never fabricate trends or a success status.
+    Status contract: fetch_status OK/ERROR; data_status
+    OK/NO_MATCHING_TRENDS/SOURCE_UNAVAILABLE. Provenance and hashes
+    are internal. Failures never fabricate trends or success.
     """
     limit = max(0, min(int(limit), MAX_TRENDS))
-    fetched_at = now_iso()
+    fetched_at = fetched_at or now_iso()
     try:
         if opener is None:
             req = urllib.request.Request(
@@ -173,24 +217,32 @@ def fetch_trends(opener=None, limit: int = 3) -> dict:
             opened = opener(TRENDS_RSS_URL)
             raw_bytes = opened if isinstance(opened, bytes) \
                 else str(opened).encode("utf-8")
-        xml_text = raw_bytes.decode("utf-8", "replace")
-        raw = parse_trends_rss(xml_text)
+        raw = parse_trends_rss(raw_bytes.decode("utf-8", "replace"))
     except Exception as exc:
-        return {"status": INSUFFICIENT, "trends": [],
-                "fetch_status": "error",
-                "reason": f"source_unavailable:{type(exc).__name__}",
+        category = _fetch_error_category(exc)
+        provenance = {
+            "source_id": TRENDS_SOURCE_ID,
+            "canonical_source_id": TRENDS_SOURCE_ID,
+            "source_alias": TRENDS_SOURCE_ALIAS,
+            "source_url": TRENDS_RSS_URL,
+            "implementation_status": "IMPLEMENTED",
+            "access_status": "PUBLIC_NO_LOGIN",
+            "runtime_status": "SOURCE_UNAVAILABLE",
+            "fetch_status": "ERROR", "data_status": "SOURCE_UNAVAILABLE",
+            "freshness": "UNKNOWN", "error_category": category,
+            "error_type": type(exc).__name__, "fetched_at": fetched_at,
+            "content_hash": hashlib.sha256(b"").hexdigest(),
+            "normalized_hash": canonical_hash([]),
+            "raw_item_count": 0, "kept_count": 0, "filtered_count": 0}
+        return {"status": "SOURCE_UNAVAILABLE", "trends": [],
+                "fetch_status": "ERROR",
+                "data_status": "SOURCE_UNAVAILABLE",
+                "runtime_status": "SOURCE_UNAVAILABLE",
+                "freshness": "UNKNOWN",
+                "reason": f"source_unavailable:{category}",
+                "error_category": category,
                 "error_type": type(exc).__name__,
-                "error_detail": str(exc)[:300],
-                "fetched_at": fetched_at,
-                "_provenance": {
-                    "source_id": "google_trends_rss",
-                    "source_url": TRENDS_RSS_URL,
-                    "fetch_status": "error",
-                    "error_type": type(exc).__name__,
-                    "content_hash": hashlib.sha256(b"").hexdigest(),
-                    "normalized_hash": canonical_hash([]),
-                    "raw_item_count": 0, "kept_count": 0,
-                    "filtered_count": 0}}
+                "fetched_at": fetched_at, "_provenance": provenance}
     trends, seen, filtered = [], set(), 0
     for item in raw:
         norm = normalize_keyword(item["keyword"])
@@ -199,10 +251,7 @@ def fetch_trends(opener=None, limit: int = 3) -> dict:
             continue
         seen.add(norm)
         verdict = classify_trend(item["keyword"])
-        if not verdict["keep"]:
-            filtered += 1
-            continue
-        if len(trends) >= limit:
+        if not verdict["keep"] or len(trends) >= limit:
             filtered += 1
             continue
         trends.append({
@@ -212,26 +261,32 @@ def fetch_trends(opener=None, limit: int = 3) -> dict:
             "trend_direction": item["trend_direction"],
             "published_at": item.get("published_at", ""),
             "commercial_relevance": verdict["commercial_relevance"],
-            "evidence_status": "VERIFIED" if item["trend_metric"]
-            else INSUFFICIENT,
+            # A fetched metric is recorded, not content/market verified.
+            # VERIFIED is reserved for DB evidence-record integrity.
+            "evidence_status": "RECORDED" if item["trend_metric"] else INSUFFICIENT,
             "filter_reason": verdict["filter_reason"],
-            "data_origin": "google_trends_rss"})
-    return {"status": "ok" if trends else INSUFFICIENT, "trends": trends,
-            "fetch_status": "ok",
+            "data_origin": TRENDS_SOURCE_ID})
+    data_status = "OK" if trends else "NO_MATCHING_TRENDS"
+    provenance = {
+        "source_id": TRENDS_SOURCE_ID,
+        "canonical_source_id": TRENDS_SOURCE_ID,
+        "source_alias": TRENDS_SOURCE_ALIAS,
+        "source_url": TRENDS_RSS_URL,
+        "implementation_status": "IMPLEMENTED",
+        "access_status": "PUBLIC_NO_LOGIN", "runtime_status": "OK",
+        "fetch_status": "OK", "data_status": data_status,
+        "freshness": trend_freshness(fetched_at),
+        "content_hash": hashlib.sha256(raw_bytes).hexdigest(),
+        "normalized_hash": canonical_hash(raw),
+        "raw_item_count": len(raw), "kept_count": len(trends),
+        "filtered_count": filtered, "fetched_at": fetched_at}
+    return {"status": data_status, "trends": trends,
+            "fetch_status": "OK", "data_status": data_status,
+            "runtime_status": "OK",
+            "freshness": provenance["freshness"],
             "reason": "" if trends else "no_commercial_trends_after_filter",
-            "fetched_at": fetched_at,
-            "_raw_items": raw,
-            "_provenance": {
-                "source_id": "google_trends_rss",
-                "source_url": TRENDS_RSS_URL,
-                "fetch_status": "ok",
-                "content_hash": hashlib.sha256(raw_bytes).hexdigest(),
-                "normalized_hash": canonical_hash(raw),
-                "raw_item_count": len(raw),
-                "kept_count": len(trends),
-                "filtered_count": filtered,
-                "fetched_at": fetched_at}}
-
+            "fetched_at": fetched_at, "_raw_items": raw,
+            "_provenance": provenance}
 
 def public_trend_rows(result: dict) -> list[dict]:
     """Main-table rows: no source links."""
