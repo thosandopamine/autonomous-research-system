@@ -104,6 +104,9 @@ class ResearchTask:
     max_rounds: int = MAX_SUPPLEMENTAL_ROUNDS + 1
     round: int = 1
     missing_data: list = field(default_factory=list)
+    keyword: str = ""
+    keyword_origin: str = "MANUAL"
+    evidence_references: list = field(default_factory=list)
     task_id: str = field(default_factory=lambda: new_id("task"))
 
     def to_dict(self):
@@ -167,7 +170,9 @@ class MockClaudeResearchAdapter:
 class MuOrchestrator:
     """Engine-side coordinator / validator / normalizer / distributor."""
 
-    def create_task(self, workflow, entity_type, entity_id, title) -> ResearchTask:
+    def create_task(self, workflow, entity_type, entity_id, title,
+                    keyword="", keyword_origin="MANUAL",
+                    evidence_references=None) -> ResearchTask:
         required = REQUIRED_FIELDS[entity_type]
         return ResearchTask(
             workflow=workflow, entity_type=entity_type, entity_id=entity_id,
@@ -188,6 +193,8 @@ class MuOrchestrator:
                 "Đạt evidence_criteria (nguồn, liên quan, confidence)",
                 "Không còn missing_data chưa được bổ sung trong giới hạn vòng",
             ],
+            keyword=keyword, keyword_origin=keyword_origin,
+            evidence_references=list(evidence_references or []),
         )
 
     def supplemental_task(self, task: ResearchTask, missing: list) -> ResearchTask:
@@ -201,7 +208,9 @@ class MuOrchestrator:
             completion_conditions=list(task.completion_conditions) + [
                 "Bổ sung đủ missing_data: " + ", ".join(missing)],
             max_rounds=task.max_rounds, round=task.round + 1,
-            missing_data=list(missing),
+            missing_data=list(missing), keyword=task.keyword,
+            keyword_origin=task.keyword_origin,
+            evidence_references=list(task.evidence_references),
         )
 
     @staticmethod

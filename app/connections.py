@@ -13,11 +13,13 @@ connectors are only built after access rights are confirmed.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 from pathlib import Path
 
+from .flow import TRENDS_SOURCE_ALIAS, TRENDS_SOURCE_ID, trend_freshness
 from .models import now_iso
 from .session_vault import OFFICIAL_MECHANISM, ProviderSessionManager
 
@@ -43,15 +45,27 @@ SOURCE_SEED = [
          terms="No scraping; only accounts/Pages with granted access",
          retention="metadata+excerpt; delete on rights change",
          status="planned"),
-    dict(source_id="google_trends", name="Google Trends", priority=3,
-         purpose="search demand trends by keyword/region/time",
-         access_method="official_api_or_manual_ui_evidence",
-         api_status="Trends API alpha, limited registration; manual UI "
-                    "evidence until approved",
+    dict(source_id=TRENDS_SOURCE_ALIAS,
+         name="Google Trends (compatibility alias)", priority=3,
+         purpose="Legacy family/alias ID for Google Trends RSS evidence; "
+                 "implementation is google_trends_rss",
+         access_method="compatibility_alias",
+         api_status="Compatibility alias only; canonical implemented "
+                    "connector is google_trends_rss (public RSS, no login)",
          terms="Index 0-100 is relative, never absolute search volume; "
                "record region/keyword/period/category/fetched_at",
-         retention="observation values + parameters",
-         status="planned"),
+         retention="historical alias evidence remains readable; new writes "
+                   "are canonicalized to google_trends_rss",
+         status="compatibility_alias"),
+    dict(source_id=TRENDS_SOURCE_ID, name="Google Trends RSS (Việt Nam)", priority=3,
+         purpose="Trending Now RSS observations for Vietnam; maximum 3 filtered trends",
+         access_method="public_rss_no_login",
+         api_status="Implemented public RSS connector; runtime health is reported separately",
+         terms="Relative search interest only; record source, fetched_at and hashes; no fabricated trends",
+         retention="trend evidence history + provenance",
+         status="implemented",
+         provenance_label="PLATFORM_REPORTED", metric_kind="observation",
+         pricing="free"),
     dict(source_id="youtube", name="YouTube Data API v3", priority=4,
          purpose="video/channel metadata, public statistics, comments",
          access_method="official_api",
@@ -88,6 +102,7 @@ _SEED_META = {
     "tiktok": ("PLATFORM_REPORTED", "mixed", "free_or_partner"),
     "facebook": ("PLATFORM_REPORTED", "mixed", "free_or_partner"),
     "google_trends": ("PLATFORM_REPORTED", "observation", "free"),
+    TRENDS_SOURCE_ID: ("PLATFORM_REPORTED", "observation", "free"),
     "youtube": ("PLATFORM_REPORTED", "actual", "free_quota"),
     "gdelt": ("PUBLIC_OBSERVATION", "observation", "free"),
     "world_bank": ("PLATFORM_REPORTED", "actual", "free"),
@@ -210,10 +225,7 @@ class ConnectionCenter:
                        purpose, access_method, api_status, terms, retention,
                        status, provenance_label, metric_kind, pricing,
                        updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(source_id) DO UPDATE SET
-                       provenance_label=excluded.provenance_label,
-                       metric_kind=excluded.metric_kind,
-                       pricing=excluded.pricing""",
+                       ON CONFLICT(source_id) DO NOTHING""",
                     (s["source_id"], s["name"], s["priority"], s["purpose"],
                      s["access_method"], s["api_status"], s["terms"],
                      s["retention"], s["status"],
@@ -225,11 +237,69 @@ class ConnectionCenter:
             conn.close()
 
     def list_sources(self) -> list[dict]:
-        self.seed_sources()
+        """Read-only registry view.
+
+        Seeding is a controlled startup/init operation (see
+        ``seed_sources`` callers); listing sources, including GET
+        /sources, must not write to the database.
+        """
         conn = self._conn()
         try:
-            return [dict(r) for r in conn.execute(
+            rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM source_registry ORDER BY priority, source_id")]
+            latest_attempt = latest_success = None
+            try:
+                attempts = [dict(r) for r in conn.execute(
+                    """SELECT source_id, fetched_at, status, provenance_json
+                       FROM trend_evidence WHERE source_id IN (?,?)
+                       ORDER BY fetched_at DESC, evidence_id DESC""",
+                    (TRENDS_SOURCE_ID, TRENDS_SOURCE_ALIAS))]
+            except sqlite3.Error:
+                attempts = []
+            for row in attempts:
+                try:
+                    prov = json.loads(row.get("provenance_json") or "{}")
+                except ValueError:
+                    prov = {}
+                fetch_status = str(prov.get("fetch_status") or "").upper()
+                if fetch_status not in ("OK", "ERROR"):
+                    fetch_status = "OK" if row.get("status") in (
+                        "ok", "OK", "NO_MATCHING_TRENDS") else "ERROR"
+                if latest_attempt is None:
+                    latest_attempt = (row, fetch_status)
+                if fetch_status == "OK":
+                    latest_success = row
+                    break
+            for row in rows:
+                sid = row["source_id"]
+                row["stored_status"] = row.get("status", "")
+                row["canonical_source_id"] = TRENDS_SOURCE_ID if sid in (TRENDS_SOURCE_ID, TRENDS_SOURCE_ALIAS) else sid
+                row["source_alias"] = TRENDS_SOURCE_ALIAS if sid == TRENDS_SOURCE_ID else TRENDS_SOURCE_ID if sid == TRENDS_SOURCE_ALIAS else ""
+                row["is_alias"] = sid == TRENDS_SOURCE_ALIAS
+                row["alias_of"] = TRENDS_SOURCE_ID if sid == TRENDS_SOURCE_ALIAS else ""
+                row["compatibility_alias"] = sid == TRENDS_SOURCE_ALIAS
+                if sid in (TRENDS_SOURCE_ID, TRENDS_SOURCE_ALIAS):
+                    # Alias references the canonical implementation.  Its
+                    # legacy stored "planned" value (if present in an old
+                    # DB) is registry history, not runtime status.
+                    row.update(implementation_status="IMPLEMENTED",
+                               access_status="PUBLIC_NO_LOGIN")
+                    if sid == TRENDS_SOURCE_ALIAS:
+                        row.update(status="compatibility_alias",
+                                   source_family=TRENDS_SOURCE_ALIAS)
+                else:
+                    row.update(implementation_status="PLANNED" if row.get("status") == "planned" else "PENDING_ACCESS", access_status="NOT_CONFIGURED")
+                if sid in (TRENDS_SOURCE_ID, TRENDS_SOURCE_ALIAS):
+                    if latest_attempt is None:
+                        row.update(runtime_status="NOT_TESTED", freshness="UNKNOWN", last_fetched_at="")
+                    else:
+                        attempt, fetch_status = latest_attempt
+                        row.update(runtime_status="SOURCE_UNAVAILABLE" if fetch_status == "ERROR" else "OK",
+                                   freshness=trend_freshness(latest_success["fetched_at"]) if latest_success else "UNKNOWN",
+                                   last_fetched_at=attempt["fetched_at"])
+                else:
+                    row.update(runtime_status="NOT_TESTED", freshness="UNKNOWN", last_fetched_at="")
+            return rows
         finally:
             conn.close()
 

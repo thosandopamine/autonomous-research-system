@@ -258,6 +258,23 @@ def logout(request: Request, csrf_token: str = Form("")):
     return resp
 
 
+def trend_status_html(result, request):
+    attempt = result.get("refresh_attempt") or {}
+    attempt_at = attempt.get("attempted_at") or result.get("last_attempt_at")
+    attempt_status = attempt.get("status") or result.get("refresh_attempt_status")
+    return (f"<div class='card'><b>Google Trends RSS</b> "
+            f"<span class='muted'>fetch {esc(result.get('fetch_status'))} · "
+            f"data {esc(result.get('data_status'))} · "
+            f"{esc(result.get('freshness'))} · cached_fetched_at "
+            f"{esc(result.get('cached_fetched_at') or result.get('fetched_at') or '—')}"
+            + (f" · last_attempt {esc(attempt_status)} {esc(attempt_at)}"
+               if attempt_at else "")
+            + (f" · error {esc(result.get('error_category'))}" if result.get('error_category') else "")
+            + "</span>"
+            f"<form method='post' action='/trends/refresh'>{csrf_field(request)}"
+            "<button class='soft'>Làm mới trends</button></form></div>")
+
+
 @app.get("/", response_class=HTMLResponse)
 def overview(request: Request):
     counts = {t.value: len(system.store.list_snapshots(t)) for t in EntityType}
@@ -271,7 +288,7 @@ def overview(request: Request):
                              ("Episodes", counts["episode"]),
                              ("Products", counts["product"]),
                              ("Chờ Káo duyệt", waiting)])
-    trend_result = system.fetch_and_record_trends()
+    trend_result = system.get_cached_trends()
     trend_rows = flow_mod.public_trend_rows(trend_result)
     if trend_rows:
         trends_html = "".join(
@@ -280,16 +297,20 @@ def overview(request: Request):
             f" · relevance {esc(t['commercial_relevance'])}</span>"
             f"<form method='post' action='/keyword'>{csrf_field(request)}"
             f"<input type='hidden' name='keyword' value='{esc(t['keyword'])}'>"
+            f"<input type='hidden' name='evidence_id' value='{esc(trend_result.get('evidence_id') or '')}'>"
+            "<input type='hidden' name='keyword_origin' value='GOOGLE_TRENDS_RSS'>"
             "<button class='soft'>Chọn trend này</button></form></div>"
             for t in trend_rows)
     else:
-        trends_html = ("<div class='card muted'>INSUFFICIENT_DATA — chưa có "
-                       "trend thương mại nào sau lọc; không bù trend giả.</div>")
-    body = f"""<h2>3 trends đang thịnh (đã lọc)</h2>{trends_html}
+        trends_html = (f"<div class='card muted'>{esc(trend_result.get('data_status'))} — "
+                       "chưa có trend thương mại nào sau lọc hoặc chưa tải; "
+                       "không bù trend giả.</div>")
+    body = f"""<h2>3 trends đang thịnh (đã lọc)</h2>{trend_status_html(trend_result, request)}{trends_html}
     <p class='muted'>Nhập keyword, Cạp Cạp lo phần còn lại.
     Research hiện là MOCK; nguồn thật Phase 3, Claude thật Phase 4.</p>
     <div class='card'><form method='post' action='/keyword'>{csrf_field(request)}
     <input name='keyword' size='48' placeholder='Nhập keyword… ví dụ: Tết cổ truyền' required>
+    <input type='hidden' name='keyword_origin' value='MANUAL'>
     <button>Bắt đầu nghiên cứu</button></form></div>
     <div class='cards'>{cards}</div>
     <div class='card'><b>Luồng dễ hiểu</b><p class='muted'>Keyword → Claude
@@ -339,16 +360,36 @@ def _flow_payloads(record_type):
 @app.get("/trends", response_class=HTMLResponse)
 def trends_page(request: Request, sort: str = "commercial_relevance",
                 q: str = "", evidence_status: str = ""):
-    result = system.fetch_and_record_trends()
+    result = system.get_cached_trends()
     filters = {k: v for k, v in (("q", q), ("evidence_status", evidence_status)) if v}
     rows = flow_mod.sheet_rows(flow_mod.public_trend_rows(result),
                                sort_by=sort, filters=filters)
-    body = ("<p class='muted'>Tối đa 3 trends đã lọc; thiếu thì hiện ít hơn, "
+    select_forms = "".join(
+        f"<div class='card'><b>{esc(t['keyword'])}</b>"
+        f"<form method='post' action='/keyword'>{csrf_field(request)}"
+        f"<input type='hidden' name='keyword' value='{esc(t['keyword'])}'>"
+        f"<input type='hidden' name='evidence_id' value='{esc(result.get('evidence_id') or '')}'>"
+        "<input type='hidden' name='keyword_origin' value='GOOGLE_TRENDS_RSS'>"
+        "<button class='soft'>Chọn trend này</button></form></div>"
+        for t in rows)
+    body = ("<p class='muted'>Tối đa 3 trends đã lọc; trang này chỉ đọc cache, "
+            "bấm Làm mới mới gọi Google Trends RSS. Thiếu thì hiện ít hơn, "
             "không bù trend giả. Sắp xếp: ?sort=commercial_relevance</p>"
+            + trend_status_html(result, request)
             + sheet_table(rows, ["keyword", "trend_metric", "trend_direction",
                                  "commercial_relevance", "evidence_status",
-                                 "filter_reason"]))
+                                 "filter_reason"])
+            + select_forms)
     return page("Trends", body, "/trends")
+
+
+@app.post("/trends/refresh")
+def refresh_trends(request: Request, csrf_token: str = Form("")):
+    principal, err = require_owner(request, csrf_token)
+    if err:
+        return err
+    system.refresh_trends()
+    return RedirectResponse("/trends", status_code=303)
 
 
 @app.get("/characters", response_class=HTMLResponse)
@@ -717,7 +758,10 @@ def sources_page():
         f"<tr><td><b>{esc(s['name'])}</b><br><span class='muted'>"
         f"{esc(s['purpose'])}</span></td><td>{esc(s['access_method'])}</td>"
         f"<td>{esc(s['api_status'])}</td><td>{esc(s['terms'])}</td>"
-        f"<td>{esc(s['retention'])}</td><td>{esc(s['status'])}</td>"
+        f"<td>{esc(s['retention'])}</td><td>{esc(s['status'])}<br>"
+        f"<span class='muted'>{esc(s.get('implementation_status'))} · "
+        f"{esc(s.get('access_status'))} · runtime {esc(s.get('runtime_status'))} · "
+        f"{esc(s.get('freshness'))}</span></td>"
         f"<td>{esc(s.get('provenance_label'))}<br><span class='muted'>"
         f"{esc(s.get('metric_kind'))} · {esc(s.get('pricing'))}</span></td></tr>"
         for s in connections.list_sources())
@@ -842,12 +886,14 @@ def monitor(request: Request):
 
 @app.post("/keyword")
 def start_keyword(request: Request, keyword: str = Form(...),
+                  keyword_origin: str = Form("MANUAL"),
+                  evidence_id: str = Form(""),
                   csrf_token: str = Form("")):
     principal, err = require_owner(request, csrf_token)
     if err:
         return err
     try:
-        system.start_from_keyword(keyword)
+        system.start_from_keyword(keyword, keyword_origin=keyword_origin, evidence_id=evidence_id or None)
     except ValueError as exc:
         return page("Không bắt đầu được", f"<div class='card'>{esc(exc)}</div>")
     return RedirectResponse("/approvals", status_code=303)

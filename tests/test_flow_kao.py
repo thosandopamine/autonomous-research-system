@@ -22,7 +22,7 @@ def test_trends_filtered_max3_no_fake():
 def test_trends_failure_insufficient():
     def boom(url): raise OSError("down")
     r = flow.fetch_trends(opener=boom)
-    assert r["status"] == "INSUFFICIENT_DATA" and r["trends"] == []
+    assert r["status"] == "SOURCE_UNAVAILABLE" and r["data_status"] == "SOURCE_UNAVAILABLE" and r["trends"] == []
 
 def test_win_score_incomplete_not_zero():
     s = flow.compute_win_score({"commercial_performance": 50})

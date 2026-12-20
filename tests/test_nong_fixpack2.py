@@ -172,7 +172,7 @@ RSS = """<rss xmlns:ht="https://trends.google.com/trending/rss"><channel>
 def test_rss_hash_actual_content_and_normalized():
     result = flow.fetch_trends(opener=lambda url: RSS)
     prov = result["_provenance"]
-    assert result["fetch_status"] == "ok"
+    assert result["fetch_status"] == "OK"
     assert prov["content_hash"] == hashlib.sha256(
         RSS.encode()).hexdigest()
     assert prov["raw_item_count"] == 2
@@ -190,8 +190,8 @@ def test_rss_fetch_error_status_exact():
     def boom(url):
         raise TimeoutError("slow")
     result = flow.fetch_trends(opener=boom)
-    assert result["status"] == "INSUFFICIENT_DATA"
-    assert result["fetch_status"] == "error"
+    assert result["status"] == "SOURCE_UNAVAILABLE"
+    assert result["fetch_status"] == "ERROR"
     assert result["error_type"] == "TimeoutError"
     assert result["trends"] == []
-    assert result["_provenance"]["fetch_status"] == "error"
+    assert result["_provenance"]["fetch_status"] == "ERROR"
