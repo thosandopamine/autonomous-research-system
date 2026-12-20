@@ -162,7 +162,13 @@ def test_keyword_evidence_reference_and_manual(tmp_path):
     assert ref["evidence_id"] == fetched["evidence_id"]
     assert ref["reference_status"] == "VERIFIED"
     assert ref["evidence_integrity_status"] == "VERIFIED"
-    assert ref["verification_scope"] == "RECORD_INTEGRITY_ONLY"
+    assert ref["verification_scope"] == (
+        "STRUCTURAL_DB_FIELD_CONSISTENCY_ONLY_"
+        "NO_RAW_DIGEST_RECOMPUTATION_"
+        "NO_CONTENT_OR_MARKET_VERIFICATION")
+    assert ref["digest_recomputed_from_raw_source"] is False
+    assert ref["content_verified"] is False
+    assert ref["market_verified"] is False
     logs = system.store.list_logs(EntityType.SERIES, result["id"])
     payloads = [json.loads(r["payload_json"]) if isinstance(r.get("payload_json"), str) else r.get("payload", {}) for r in logs]
     assert any(p.get("evidence_references") == [ref] for p in payloads)
@@ -240,6 +246,9 @@ def test_get_pages_read_cache_only(tmp_path, monkeypatch):
     conn.close()
     response = client.get("/sources")
     assert response.status_code == 200
+    assert "Google Trends RSS đã triển khai" in response.text
+    assert "planned/chưa kết nối" in response.text
+    assert "Chưa scrape, chưa nối thật" not in response.text
     conn = sqlite3.connect(main.DB_PATH)
     after = conn.execute("SELECT * FROM source_registry ORDER BY source_id").fetchall()
     conn.close()
@@ -285,23 +294,36 @@ def test_evidence_integrity_rejects_wrong_url_or_hash_and_keeps_stale(tmp_path):
     # Stale is separate from integrity: old successful evidence remains
     # referenceable and reports STALE.
     ref = system.validate_trend_evidence_reference(
-        fetched["evidence_id"], "Tết cổ truyền")
+        fetched["evidence_id"], "Tết cổ truyền",
+        now="2026-12-20T01:00:00+00:00")
     assert ref["freshness"] == "STALE"
     assert ref["reference_status"] == "VERIFIED"
-    assert ref["verification_scope"] == "RECORD_INTEGRITY_ONLY"
+    assert ref["verification_scope"] == (
+        "STRUCTURAL_DB_FIELD_CONSISTENCY_ONLY_"
+        "NO_RAW_DIGEST_RECOMPUTATION_"
+        "NO_CONTENT_OR_MARKET_VERIFICATION")
+    assert ref["digest_recomputed_from_raw_source"] is False
+    assert ref["content_verified"] is False
+    assert ref["market_verified"] is False
 
-    def insert_bad(evidence_id, source_url, content_hash, normalized_hash):
+    def insert_bad(evidence_id, source_url, content_hash, normalized_hash,
+                   prov_overrides=None, row_status="OK",
+                   prov_content_hash=None):
+        provenance = {"source_id": "google_trends_rss",
+                      "canonical_source_id": "google_trends_rss",
+                      "source_url": source_url,
+                      "content_hash": (content_hash if prov_content_hash is None
+                                       else prov_content_hash),
+                      "normalized_hash": normalized_hash,
+                      "fetch_status": "OK", "data_status": "OK",
+                      "fetched_at": T0}
+        provenance.update(prov_overrides or {})
         conn = sqlite3.connect(system.adapter.db_path)
         conn.execute(
             "INSERT INTO trend_evidence VALUES (?,?,?,?,?,?,?,?)",
             (evidence_id, "google_trends_rss", source_url, content_hash,
-             T0, "OK", json.dumps([{"keyword": "Tết cổ truyền"}]),
-             json.dumps({"source_id": "google_trends_rss",
-                         "canonical_source_id": "google_trends_rss",
-                         "source_url": source_url,
-                         "content_hash": content_hash,
-                         "normalized_hash": normalized_hash,
-                         "fetch_status": "OK", "data_status": "OK"})))
+             T0, row_status, json.dumps([{"keyword": "Tết cổ truyền"}]),
+             json.dumps(provenance)))
         conn.commit(); conn.close()
 
     insert_bad("tev_bad_url", "https://example.invalid/rss", "a" * 64, "b" * 64)
@@ -314,6 +336,49 @@ def test_evidence_integrity_rejects_wrong_url_or_hash_and_keeps_stale(tmp_path):
     with pytest.raises(ValueError, match="integrity error: normalized_hash"):
         system.validate_trend_evidence_reference(
             "tev_bad_normalized", "Tết cổ truyền")
+    insert_bad("tev_hash_mismatch", flow.TRENDS_RSS_URL, "f" * 64, "b" * 64,
+               prov_content_hash="0" * 64)
+    with pytest.raises(ValueError, match="integrity error: content_hash mismatch"):
+        system.validate_trend_evidence_reference(
+            "tev_hash_mismatch", "Tết cổ truyền")
+    insert_bad("tev_fetched_mismatch", flow.TRENDS_RSS_URL, "1" * 64, "b" * 64,
+               prov_overrides={"fetched_at": "2026-12-20T00:05:00+00:00"})
+    with pytest.raises(ValueError, match="provenance fetched_at mismatch"):
+        system.validate_trend_evidence_reference(
+            "tev_fetched_mismatch", "Tết cổ truyền")
+    insert_bad("tev_bad_fetch_status", flow.TRENDS_RSS_URL, "2" * 64, "b" * 64,
+               prov_overrides={"fetch_status": "MAYBE"})
+    with pytest.raises(ValueError, match="provenance fetch_status invalid"):
+        system.validate_trend_evidence_reference(
+            "tev_bad_fetch_status", "Tết cổ truyền")
+    insert_bad("tev_bad_data_status", flow.TRENDS_RSS_URL, "3" * 64, "b" * 64,
+               prov_overrides={"data_status": "PARTIAL"})
+    with pytest.raises(ValueError, match="provenance data_status invalid"):
+        system.validate_trend_evidence_reference(
+            "tev_bad_data_status", "Tết cổ truyền")
+    # Contradictory pair: successful fetch cannot be SOURCE_UNAVAILABLE,
+    # and provenance must not contradict the row status column.
+    insert_bad("tev_status_contradiction", flow.TRENDS_RSS_URL, "4" * 64, "b" * 64,
+               prov_overrides={"data_status": "SOURCE_UNAVAILABLE"})
+    with pytest.raises(ValueError, match="integrity error"):
+        system.validate_trend_evidence_reference(
+            "tev_status_contradiction", "Tết cổ truyền")
+    insert_bad("tev_row_contradiction", flow.TRENDS_RSS_URL, "5" * 64, "b" * 64,
+               row_status="SOURCE_UNAVAILABLE")
+    with pytest.raises(ValueError, match="row status contradiction"):
+        system.validate_trend_evidence_reference(
+            "tev_row_contradiction", "Tết cổ truyền")
+    # A valid-format digest with no raw source stored is only checked
+    # for format/DB consistency; it must not claim digest verification.
+    insert_bad("tev_unverifiable_digest", flow.TRENDS_RSS_URL, "6" * 64, "b" * 64)
+    digest_ref = system.validate_trend_evidence_reference(
+        "tev_unverifiable_digest", "Tết cổ truyền",
+        now="2026-12-20T01:00:00+00:00")
+    assert digest_ref["freshness"] == "STALE"
+    assert "NO_RAW_DIGEST_RECOMPUTATION" in digest_ref["verification_scope"]
+    assert digest_ref["digest_recomputed_from_raw_source"] is False
+    assert digest_ref["content_verified"] is False
+    assert digest_ref["market_verified"] is False
     # Client-supplied provenance fields in the keyword route are not an
     # input at all; validation is rebuilt from the DB record above.
 

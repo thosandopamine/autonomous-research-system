@@ -734,11 +734,14 @@ class ResearchSystem:
             return None
         return self._decode_evidence_row(dict(row))
 
-    def _validate_trend_evidence_integrity(self, row: dict) -> str:
-        """Validate DB-record integrity only; return freshness.
+    def _validate_trend_evidence_integrity(self, row: dict, now=None) -> str:
+        """Validate structural/DB field consistency only; return freshness.
 
-        This does not verify market/content claims.  Provenance is read
-        from the DB row; no client-supplied provenance is accepted here.
+        This checks stored fields against each other.  It does not
+        recompute any digest from raw source data (no raw snapshot is
+        stored) and does not verify content or market claims.
+        Provenance is read from the DB row; no client-supplied
+        provenance is accepted here.
         """
         prov = row.get("provenance") or {}
         if row.get("source_id") not in flow_mod.TRENDS_SOURCE_IDS:
@@ -759,15 +762,62 @@ class ResearchSystem:
             raise ValueError("trend evidence integrity error: content_hash mismatch")
         if not self._is_sha256(prov.get("normalized_hash")):
             raise ValueError("trend evidence integrity error: normalized_hash format")
-        if flow_mod.parse_iso_datetime(row.get("fetched_at")) is None:
+        row_fetched_at = flow_mod.parse_iso_datetime(row.get("fetched_at"))
+        if row_fetched_at is None:
             raise ValueError("trend evidence integrity error: fetched_at format")
-        return flow_mod.trend_freshness(row["fetched_at"])
+        if prov.get("fetched_at") is not None:
+            prov_fetched_at = flow_mod.parse_iso_datetime(prov.get("fetched_at"))
+            if prov_fetched_at is None or prov_fetched_at != row_fetched_at:
+                raise ValueError(
+                    "trend evidence integrity error: provenance fetched_at mismatch")
+        # Provenance statuses, when recorded, must be valid values and
+        # must not contradict the row (derived statuses / status column)
+        # or each other.
+        valid_combinations = {
+            "OK": {"OK", "NO_MATCHING_TRENDS"},
+            "ERROR": {"SOURCE_UNAVAILABLE"},
+        }
+        prov_fetch = prov.get("fetch_status")
+        prov_data = prov.get("data_status")
+        if prov_fetch is not None:
+            prov_fetch = str(prov_fetch).upper()
+            if prov_fetch not in valid_combinations:
+                raise ValueError(
+                    "trend evidence integrity error: provenance fetch_status invalid")
+            if prov_fetch != row.get("fetch_status"):
+                raise ValueError(
+                    "trend evidence integrity error: provenance fetch_status mismatch")
+        if prov_data is not None:
+            prov_data = str(prov_data).upper()
+            if prov_data not in {"OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"}:
+                raise ValueError(
+                    "trend evidence integrity error: provenance data_status invalid")
+            if prov_data != row.get("data_status"):
+                raise ValueError(
+                    "trend evidence integrity error: provenance data_status mismatch")
+        fetch_status = prov_fetch or row.get("fetch_status")
+        data_status = prov_data or row.get("data_status")
+        if data_status not in valid_combinations.get(fetch_status, set()):
+            raise ValueError(
+                "trend evidence integrity error: fetch/data status contradiction")
+        row_status = str(row.get("status") or "").upper()
+        if row_status in {"OK", "NO_MATCHING_TRENDS", "SOURCE_UNAVAILABLE"} \
+                and row_status != data_status:
+            raise ValueError(
+                "trend evidence integrity error: row status contradiction")
+        if data_status == "OK" and not row.get("trends"):
+            raise ValueError(
+                "trend evidence integrity error: data_status OK without trends")
+        if data_status == "NO_MATCHING_TRENDS" and row.get("trends"):
+            raise ValueError(
+                "trend evidence integrity error: NO_MATCHING_TRENDS with trends")
+        return flow_mod.trend_freshness(row["fetched_at"], now=now)
 
-    def validate_trend_evidence_reference(self, evidence_id: str, keyword: str) -> dict:
+    def validate_trend_evidence_reference(self, evidence_id: str, keyword: str, now=None) -> dict:
         row = self.get_trend_evidence(evidence_id)
         if row is None:
             raise ValueError("invalid Google Trends evidence reference")
-        freshness = self._validate_trend_evidence_integrity(row)
+        freshness = self._validate_trend_evidence_integrity(row, now=now)
         if row["fetch_status"] != "OK":
             raise ValueError("Google Trends evidence is not a successful fetch")
         wanted = flow_mod.normalize_keyword(keyword)
@@ -783,12 +833,19 @@ class ResearchSystem:
             "fetched_at": row["fetched_at"],
             "content_hash": row["content_hash"],
             "normalized_hash": prov["normalized_hash"],
-            # VERIFIED means only that this DB evidence record exists
-            # and passed narrow integrity checks; it is not approval
-            # and does not verify downstream content/market claims.
+            # VERIFIED means only structural/DB field consistency of
+            # this stored record.  No digest is recomputed from raw
+            # source data (none is stored), and neither content nor
+            # market claims are verified; it is not approval.
             "reference_status": "VERIFIED",
             "evidence_integrity_status": "VERIFIED",
-            "verification_scope": "RECORD_INTEGRITY_ONLY",
+            "verification_scope": (
+                "STRUCTURAL_DB_FIELD_CONSISTENCY_ONLY_"
+                "NO_RAW_DIGEST_RECOMPUTATION_"
+                "NO_CONTENT_OR_MARKET_VERIFICATION"),
+            "digest_recomputed_from_raw_source": False,
+            "content_verified": False,
+            "market_verified": False,
             "fetch_status": row["fetch_status"],
             "data_status": row["data_status"],
             "freshness": freshness,

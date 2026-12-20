@@ -751,9 +751,10 @@ def test_connection(request: Request, csrf_token: str = Form("")):
 
 @app.get("/sources", response_class=HTMLResponse)
 def sources_page():
-    body = ("<p class='muted'>Nguồn thật cho Claude (Phase 3): ưu tiên "
-            "TikTok/Facebook cho affiliate + content. Chưa scrape, chưa nối "
-            "thật; connector chỉ xây khi quyền truy cập rõ ràng.</p>")
+    body = ("<p class='muted'>Google Trends RSS đã triển khai và là nguồn "
+            "thật đang dùng cho xu hướng. Các nguồn còn lại (TikTok/Facebook, "
+            "affiliate và nguồn khác) vẫn ở trạng thái planned/chưa kết nối; "
+            "chỉ xây connector khi quyền truy cập rõ ràng.</p>")
     rows = "".join(
         f"<tr><td><b>{esc(s['name'])}</b><br><span class='muted'>"
         f"{esc(s['purpose'])}</span></td><td>{esc(s['access_method'])}</td>"
